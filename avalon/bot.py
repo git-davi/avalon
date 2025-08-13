@@ -15,7 +15,7 @@ from .game import AvalonGame, GameState
 from .config import TWO_FAIL_MISSIONS
 from .views import (
     JoinGameView, TeamVoteView, GameView, MissionVoteView,
-    create_lobby_embed, create_game_embed,
+    create_lobby_embed, create_game_embed, create_role_embed,
     send_role_dms, send_assassination_message, send_game_over_message
 )
 
@@ -49,10 +49,26 @@ async def on_ready():
     """Bot startup event."""
     logger.info(f'{bot.user} has connected to Discord!')
     try:
+        # Log invite URL to ensure the bot is invited with the correct scopes
+        invite_url = (
+            f"https://discord.com/api/oauth2/authorize?client_id={bot.user.id}"
+            f"&scope=bot%20applications.commands&permissions=0"
+        )
+        logger.info(f"Invite URL (includes applications.commands): {invite_url}")
+
+        # Sync global commands (may take time to propagate to clients)
         synced = await bot.tree.sync()
         logger.info(f'Synced {len(synced)} command(s)')
         if DEBUG_MODE:
             logger.debug(f'Available commands: {[cmd.name for cmd in synced]}')
+
+        # Also sync commands per guild for immediate availability in servers
+        for guild in bot.guilds:
+            try:
+                await bot.tree.sync(guild=guild)
+                logger.info(f'Synced commands to guild {guild.name} ({guild.id})')
+            except Exception as ge:
+                logger.error(f'Failed to sync commands to guild {guild.id}: {ge}')
     except Exception as e:
         logger.error(f'Failed to sync commands: {e}')
 
@@ -197,6 +213,26 @@ async def assassinate(interaction: discord.Interaction, target: discord.Member):
             del active_ai_players[game.channel_id]
     else:
         await interaction.followup.send("Invalid assassination attempt!", ephemeral=True)
+
+
+@bot.tree.command(name="role", description="Privately view your current role for this game")
+async def view_role(interaction: discord.Interaction):
+    """Send the user's role ephemerally as a fallback when DMs are disabled."""
+    await interaction.response.defer(ephemeral=True)
+
+    channel_id = interaction.channel_id
+    if channel_id not in active_games:
+        await interaction.followup.send("No active game in this channel.", ephemeral=True)
+        return
+
+    game = active_games[channel_id]
+    role_info = game.get_role_info_for_player(interaction.user.id)
+    if not role_info:
+        await interaction.followup.send("You are not in this game or roles have not been assigned yet.", ephemeral=True)
+        return
+
+    embed = create_role_embed(role_info)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 # Debug commands (only available in debug mode)
@@ -362,16 +398,21 @@ active_ai_players: Dict[int, Dict[int, 'AIPlayer']] = {}
 
 async def send_mission_votes(game: AvalonGame):
     """Send mission vote buttons to all players on the team."""
+    channel = bot.get_channel(game.channel_id)
+    if not channel or not hasattr(channel, 'guild'):
+        logger.error(f"Could not find guild for game in channel {game.channel_id}")
+        return
+    guild = channel.guild
+
     for user_id in game.proposed_team:
         try:
-            member = await bot.fetch_user(user_id)
+            member = guild.get_member(user_id) or await guild.fetch_member(user_id)
             if member:
                 view = MissionVoteView(game, user_id, bot)
                 await member.send(f"**Round {game.current_round}** - You are on the mission team. Please vote:", view=view)
         except discord.NotFound:
             pass
         except discord.Forbidden:
-            channel = bot.get_channel(game.channel_id)
             if channel:
                 await channel.send(f"<@{user_id}>, I could not send you your mission vote. Please enable DMs from server members.")
     
@@ -389,10 +430,27 @@ async def process_team_vote_results(game: AvalonGame):
         description=f"**{approvals} Approve, {rejections} Reject**",
         color=discord.Color.green() if approvals > rejections else discord.Color.red()
     )
+
+    # Add detailed per-player votes in separate lists
+    try:
+        approved_players = []
+        rejected_players = []
+        for player in game.players:
+            vote_value = game.team_votes.get(player.user_id)
+            if vote_value is True:
+                approved_players.append(player.username)
+            elif vote_value is False:
+                rejected_players.append(player.username)
+        
+        if approved_players:
+            vote_embed.add_field(name="👍 Approved", value="\n".join(approved_players), inline=True)
+        if rejected_players:
+            vote_embed.add_field(name="👎 Rejected", value="\n".join(rejected_players), inline=True)
+    except Exception as e:
+        logger.error(f"Error building vote breakdown: {e}")
     
     if game.state == GameState.MISSION:
         vote_embed.add_field(name="Result", value="Team Approved! Starting mission...", inline=False)
-        await send_mission_votes(game)
     elif game.state == GameState.TEAM_PROPOSAL:
         vote_embed.add_field(name="Result", value="Team Rejected! Moving to next leader...", inline=False)
     elif game.state == GameState.FINISHED:
@@ -403,9 +461,21 @@ async def process_team_vote_results(game: AvalonGame):
     if channel:
         await channel.send(embed=vote_embed)
         
-        if game.state != GameState.FINISHED:
+        # Handle post-vote actions based on outcome
+        if game.state == GameState.MISSION:
+            # Team approved: send mission banner and start mission votes
+            team_names = [next(p.username for p in game.players if p.user_id == uid) for uid in game.proposed_team]
+            mission_banner = discord.Embed(
+                title=f"🚀 Round {game.current_round} - Mission in Progress",
+                description=f"**Mission Team:** {', '.join(team_names)}\n\n⏳ Team members are voting on the mission outcome via DM...",
+                color=discord.Color.orange()
+            )
+            await channel.send(embed=mission_banner)
+            await send_mission_votes(game)
+        elif game.state == GameState.TEAM_PROPOSAL:
+            # Team rejected: show game summary
             await channel.send(embed=create_game_embed(game), view=GameView(game))
-        else:
+        elif game.state == GameState.FINISHED:
             await send_game_over_message(game, bot)
     
     # Trigger AI for the next phase
@@ -414,35 +484,52 @@ async def process_team_vote_results(game: AvalonGame):
 
 async def process_mission_vote_results(game: AvalonGame):
     """Process and announce mission vote results."""
+    logger.info(f"Processing mission vote results (current_round: {game.current_round}, state: {game.state})")
     fails = sum(1 for vote in game.mission_votes.values() if not vote)
+    successes = len(game.mission_votes) - fails
+    
+    # Determine which round just completed (account for state already being updated)
+    completed_round = game.current_round if game.state == GameState.MISSION else game.current_round - 1
+    
+    # Determine if mission failed (1 fail normally, 2 fails for certain missions)
+    from .config import TWO_FAIL_MISSIONS
+    requires_two_fails = (
+        len(game.players) in TWO_FAIL_MISSIONS and 
+        (completed_round - 1) in TWO_FAIL_MISSIONS[len(game.players)]
+    )
+    mission_failed = fails >= (2 if requires_two_fails else 1)
     
     # Create mission results embed
     mission_embed = discord.Embed(
-        title=f"Round {game.current_round} - Mission Results",
-        description=f"**{fails} Fail{'s' if fails != 1 else ''}, {len(game.mission_votes) - fails} Success{'es' if len(game.mission_votes) - fails != 1 else ''}**",
-        color=discord.Color.red() if fails > 0 else discord.Color.green()
+        title=f"Round {completed_round} - Mission Results",
+        description=f"**{fails} Fail{'s' if fails != 1 else ''}, {successes} Success{'es' if successes != 1 else ''}**",
+        color=discord.Color.red() if mission_failed else discord.Color.green()
     )
     
-    # Determine mission outcome
-    game._process_mission_vote()
-    
+    # Add outcome/detail
     if game.state == GameState.FINISHED:
         winner = game.get_game_winner()
         mission_embed.add_field(name="Game Over!", value=f"The **{winner.upper()}** team wins!", inline=False)
     elif game.state == GameState.ASSASSINATION:
         mission_embed.add_field(name="Result", value="Mission Succeeded! The Assassin has a chance to win...", inline=False)
     else:
-        mission_embed.add_field(name="Result", value="Mission Succeeded! Moving to the next round.", inline=False)
+        result_text = "Mission Failed!" if mission_failed else "Mission Succeeded!"
+        mission_embed.add_field(name="Result", value=f"{result_text} Moving to the next round.", inline=False)
         
-    # Send the results
+    # Send the mission results
     channel = bot.get_channel(game.channel_id)
     if channel:
+        logger.info(f"Sending mission results embed for round {completed_round}")
         await channel.send(embed=mission_embed)
         
+        # Send updated game summary after mission results (unless game is finished)
         if game.state != GameState.FINISHED:
+            logger.info(f"Sending game summary after mission results")
             await channel.send(embed=create_game_embed(game), view=GameView(game))
         else:
             await send_game_over_message(game, bot)
+    else:
+        logger.error(f"Could not find channel {game.channel_id} for mission results")
             
     # Trigger AI for the next phase
     await run_ai_players(game)
@@ -510,6 +597,7 @@ async def run_ai_players(game: AvalonGame):
                 logger.debug(f"AI player {player.username} voted: {vote_text}")
         
         if len(game.mission_votes) == len(game.proposed_team):
+            logger.info(f"All mission votes collected, processing results (current_round: {game.current_round}, state: {game.state})")
             await process_mission_vote_results(game)
 
     elif game.state == GameState.ASSASSINATION:

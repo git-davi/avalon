@@ -130,6 +130,9 @@ class AvalonGame:
             elif role == "ASSASSIN":
                 self.assassin_id = player.user_id
         
+        # Set random starting leader
+        self.current_leader_index = random.randint(0, len(self.players) - 1)
+        
         self.state = GameState.TEAM_PROPOSAL
     
     def get_current_leader(self) -> Player:
@@ -184,7 +187,6 @@ class AvalonGame:
         else:
             # Team rejected
             self.vote_track += 1
-            self.proposed_team.clear()
             
             if self.vote_track >= 5:
                 # Evil wins by vote track
@@ -245,7 +247,6 @@ class AvalonGame:
             # Continue to next round
             self.current_round += 1
             self.current_leader_index = (self.current_leader_index + 1) % len(self.players)
-            self.proposed_team.clear()
             self.state = GameState.TEAM_PROPOSAL
     
     def assassinate(self, assassin_id: int, target_id: int) -> bool:

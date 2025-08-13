@@ -45,6 +45,8 @@ A Discord bot that facilitates games of The Resistance: Avalon for 5-10 players.
 
 ## How to Play
 
+**Important**: For the best experience, please enable "Allow direct messages from server members" in your Discord server's privacy settings. This allows the bot to send you your role and other private information directly. If you keep DMs disabled, you can use the `/role` command to view your role information.
+
 ### Starting a Game
 1. Use `/avalon_start` in any Discord channel
 2. Players click "Join Game" to join the lobby (5-10 players needed)
@@ -76,6 +78,7 @@ A Discord bot that facilitates games of The Resistance: Avalon for 5-10 players.
 - `/avalon_start` - Create a new game lobby
 - `/propose @player1 @player2...` - Propose a mission team (leader only)
 - `/assassinate @player` - Attempt to assassinate Merlin (assassin only)
+- `/role` - Privately view your assigned role for the current game
 
 ## Game Rules
 

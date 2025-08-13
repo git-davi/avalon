@@ -357,6 +357,12 @@ async def send_role_dms(game: AvalonGame, bot):
     dm_failures = []
     successful_dms = 0
     
+    channel = bot.get_channel(game.channel_id)
+    if not channel or not hasattr(channel, 'guild'):
+        logger.error(f"Could not find guild for game in channel {game.channel_id}")
+        return
+    guild = channel.guild
+
     for player in game.players:
         # Don't try to send DMs to AI players
         if player.is_ai:
@@ -365,19 +371,19 @@ async def send_role_dms(game: AvalonGame, bot):
             
         try:
             logger.debug(f"Attempting to send role DM to {player.username} (ID: {player.user_id})")
-            user = await bot.fetch_user(player.user_id)
-            if user:
+            member = guild.get_member(player.user_id) or await guild.fetch_member(player.user_id)
+            if member:
                 role_info = game.get_role_info_for_player(player.user_id)
                 if not role_info:
                     logger.error(f"No role info found for {player.username}")
                     continue
                     
                 embed = create_role_embed(role_info)
-                await user.send(embed=embed)
+                await member.send(embed=embed)
                 logger.info(f"✅ Successfully sent role DM to {player.username}")
                 successful_dms += 1
             else:
-                logger.error(f"Could not fetch user object for {player.username} ({player.user_id})")
+                logger.error(f"Could not fetch member object for {player.username} ({player.user_id}) in guild {guild.id}")
                 dm_failures.append(player)
         except discord.Forbidden as e:
             logger.warning(f"❌ Cannot send DM to {player.username} ({player.user_id}): DMs disabled or not allowed. Error: {e}")
@@ -393,29 +399,38 @@ async def send_role_dms(game: AvalonGame, bot):
     logger.info(f"DM Results: {successful_dms}/{len([p for p in game.players if p.user_id <= 900000])} successful")
     
     if dm_failures:
-        # Notify in channel about failed DMs
+        # Notify in channel about failed DMs and suggest /role fallback
         channel = bot.get_channel(game.channel_id)
         if channel:
             failed_mentions = [f"<@{p.user_id}>" for p in dm_failures]
             await channel.send(
                 f"⚠️ Could not send role information via DM to: {', '.join(failed_mentions)}\n"
-                f"Please check your DM settings and allow messages from server members, or contact the host for your role information."
+                f"Use the `/role` command here to view your role privately, or enable DMs from server members and try again."
             )
 
 
 async def send_assassination_message(game: AvalonGame, bot):
     """Send assassination prompt to the Assassin."""
     try:
-        assassin_user = bot.get_user(game.assassin_id)
-        if assassin_user:
+        channel = bot.get_channel(game.channel_id)
+        if not channel or not hasattr(channel, 'guild') or not game.assassin_id:
+            return
+        guild = channel.guild
+        
+        assassin = guild.get_member(game.assassin_id) or await guild.fetch_member(game.assassin_id)
+
+        if assassin:
             embed = discord.Embed(
                 title="🗡️ Assassination Phase",
                 description="The good team has completed 3 missions! You must now guess who Merlin is to win the game for evil.\n\nUse `/assassinate @player` in the game channel.",
                 color=discord.Color.red()
             )
-            await assassin_user.send(embed=embed)
+            await assassin.send(embed=embed)
     except discord.Forbidden:
-        pass
+        # Fallback: ping Assassin in channel if DMs blocked
+        channel = bot.get_channel(game.channel_id)
+        if channel and game.assassin_id:
+            await channel.send(f"<@{game.assassin_id}>, you are the Assassin. Use `/assassinate @player` here.")
 
 
 async def send_game_over_message(game: AvalonGame, bot):
