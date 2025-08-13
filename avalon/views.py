@@ -5,7 +5,7 @@ import discord
 from typing import Dict
 
 from .game import AvalonGame, GameState, MissionResult
-from .config import EMOJIS, ROLES
+from .config import EMOJIS, ROLES, MISSION_SIZES, TWO_FAIL_MISSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -251,13 +251,20 @@ def create_game_embed(game: AvalonGame) -> discord.Embed:
     
     # Mission track
     mission_track = []
+    player_count = len(game.players)
+    mission_sizes = MISSION_SIZES.get(player_count, [])
+    two_fail_rounds = TWO_FAIL_MISSIONS.get(player_count, [])
+    
     for i, mission in enumerate(game.missions):
+        size_info = f"({mission_sizes[i]} players)"
+        fail_condition = " (2 fails required)" if i in two_fail_rounds else ""
+        
         if mission == MissionResult.SUCCESS:
-            mission_track.append(f"{i+1}: {EMOJIS['mission_success']}")
+            mission_track.append(f"{i+1}: {EMOJIS['mission_success']} {size_info}{fail_condition}")
         elif mission == MissionResult.FAIL:
-            mission_track.append(f"{i+1}: {EMOJIS['mission_fail']}")
+            mission_track.append(f"{i+1}: {EMOJIS['mission_fail']} {size_info}{fail_condition}")
         else:
-            mission_track.append(f"{i+1}: {EMOJIS['pending']}")
+            mission_track.append(f"{i+1}: {EMOJIS['pending']} {size_info}{fail_condition}")
     
     embed.add_field(
         name="Mission Track",
