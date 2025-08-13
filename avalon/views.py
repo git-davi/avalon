@@ -197,33 +197,63 @@ class GameView(discord.ui.View):
         self.game = game
 
 
+class PlayerSelectButton(discord.ui.Button):
+    """A button representing a player that can be selected."""
+    def __init__(self, player):
+        super().__init__(label=player.username, style=discord.ButtonStyle.secondary, custom_id=f"player_{player.user_id}")
+        self.player_id = player.user_id
+
+    async def callback(self, interaction: discord.Interaction):
+        # The parent view will handle the logic
+        await self.view.handle_player_selection(self, interaction)
+
 class ProposeTeamView(discord.ui.View):
-    """View for the leader to propose a team via DM."""
+    """View for the leader to propose a team using interactive buttons."""
     def __init__(self, game: AvalonGame, bot):
         super().__init__(timeout=180)
         self.game = game
         self.bot = bot
-        team_size = self.game.get_mission_size()
-        player_options = [discord.SelectOption(label=p.username, value=str(p.user_id)) for p in self.game.players]
-        
-        self.select_menu = discord.ui.Select(
-            placeholder="Select players for the mission...",
-            min_values=team_size,
-            max_values=team_size,
-            options=player_options,
-        )
-        self.select_menu.callback = self.on_team_select
-        self.add_item(self.select_menu)
+        self.team_size = self.game.get_mission_size()
+        self.selected_players = set()
 
-    async def on_team_select(self, interaction: discord.Interaction):
+        # Add player buttons
+        for player in self.game.players:
+            self.add_item(PlayerSelectButton(player))
+
+        # Add submit button
+        self.submit_button = discord.ui.Button(label="Propose Team", style=discord.ButtonStyle.primary, custom_id="submit", disabled=True)
+        self.submit_button.callback = self.on_submit
+        self.add_item(self.submit_button)
+
+    def _update_ui(self):
+        """Update button styles and submit button state based on selections."""
+        for item in self.children:
+            if isinstance(item, PlayerSelectButton):
+                item.style = discord.ButtonStyle.success if item.player_id in self.selected_players else discord.ButtonStyle.secondary
+        
+        self.submit_button.disabled = len(self.selected_players) != self.team_size
+        self.submit_button.label = f"Propose Team ({len(self.selected_players)}/{self.team_size})"
+
+    async def handle_player_selection(self, button: PlayerSelectButton, interaction: discord.Interaction):
+        """Handle a click on a player button."""
+        if button.player_id in self.selected_players:
+            self.selected_players.remove(button.player_id)
+        elif len(self.selected_players) < self.team_size:
+            self.selected_players.add(button.player_id)
+        else:
+            await interaction.response.send_message(f"You can only select {self.team_size} players.", ephemeral=True, delete_after=5)
+            return
+        
+        self._update_ui()
+        await interaction.response.edit_message(view=self)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        """Handle the submission of the proposed team."""
         await interaction.response.defer()
         
-        team_user_ids = [int(uid) for uid in self.select_menu.values]
-        
-        # Disable the view in the DM
+        team_user_ids = list(self.selected_players)
         await interaction.message.edit(content="You have proposed the team.", view=None)
 
-        # Announce the proposal in the main game channel
         from .bot import TeamVoteView, run_ai_players
         
         channel = self.bot.get_channel(self.game.channel_id)
@@ -238,43 +268,50 @@ class ProposeTeamView(discord.ui.View):
             await channel.send(embed=embed, view=view)
             await run_ai_players(self.game)
         else:
-            # Fallback for invalid proposal, though UI should prevent this.
             await interaction.followup.send("Invalid team proposal!", ephemeral=True)
 
 class AssassinateView(discord.ui.View):
-    """View for the Assassin to choose a target via DM."""
+    """View for the Assassin to choose a target using interactive buttons."""
     def __init__(self, game: AvalonGame, bot):
         super().__init__(timeout=180)
         self.game = game
         self.bot = bot
-        
-        player_options = [
-            discord.SelectOption(label=p.username, value=str(p.user_id))
-            for p in self.game.players if p.is_good()
-        ]
-        
-        self.select_menu = discord.ui.Select(
-            placeholder="Select your target for assassination...",
-            options=player_options,
-        )
-        self.select_menu.callback = self.on_assassin_select
-        self.add_item(self.select_menu)
+        self.selected_target = None
 
-    async def on_assassin_select(self, interaction: discord.Interaction):
+        for player in self.game.players:
+            if player.is_good():
+                self.add_item(PlayerSelectButton(player))
+
+        self.submit_button = discord.ui.Button(label="Assassinate", style=discord.ButtonStyle.danger, custom_id="submit", disabled=True)
+        self.submit_button.callback = self.on_submit
+        self.add_item(self.submit_button)
+
+    def _update_ui(self):
+        """Update button styles and submit button state."""
+        for item in self.children:
+            if isinstance(item, PlayerSelectButton):
+                item.style = discord.ButtonStyle.danger if item.player_id == self.selected_target else discord.ButtonStyle.secondary
+        
+        self.submit_button.disabled = self.selected_target is None
+
+    async def handle_player_selection(self, button: PlayerSelectButton, interaction: discord.Interaction):
+        """Handle a click on a player button."""
+        self.selected_target = button.player_id if self.selected_target != button.player_id else None
+        self._update_ui()
+        await interaction.response.edit_message(view=self)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        """Handle the submission of the assassination target."""
         await interaction.response.defer()
         
-        target_id = int(self.select_menu.values[0])
-        
-        # Get member object to display name
+        target_id = self.selected_target
         guild = self.bot.get_channel(self.game.channel_id).guild
         target_member = guild.get_member(target_id) or await guild.fetch_member(target_id)
 
-        # Disable the view in the DM
         await interaction.message.edit(content=f"You have chosen to assassinate **{target_member.display_name}**.", view=None)
 
-        # Announce the result in the main game channel
         from .bot import send_game_over_message, cleanup_game
-
+        
         channel = self.bot.get_channel(self.game.channel_id)
         if self.game.assassinate(interaction.user.id, target_id):
             if self.game.is_assassination_successful(target_id):
