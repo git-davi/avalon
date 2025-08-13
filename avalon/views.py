@@ -197,6 +197,100 @@ class GameView(discord.ui.View):
         self.game = game
 
 
+class ProposeTeamView(discord.ui.View):
+    """View for the leader to propose a team via DM."""
+    def __init__(self, game: AvalonGame, bot):
+        super().__init__(timeout=180)
+        self.game = game
+        self.bot = bot
+        team_size = self.game.get_mission_size()
+        player_options = [discord.SelectOption(label=p.username, value=str(p.user_id)) for p in self.game.players]
+        
+        self.select_menu = discord.ui.Select(
+            placeholder="Select players for the mission...",
+            min_values=team_size,
+            max_values=team_size,
+            options=player_options,
+        )
+        self.select_menu.callback = self.on_team_select
+        self.add_item(self.select_menu)
+
+    async def on_team_select(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        
+        team_user_ids = [int(uid) for uid in self.select_menu.values]
+        
+        # Disable the view in the DM
+        await interaction.message.edit(content="You have proposed the team.", view=None)
+
+        # Announce the proposal in the main game channel
+        from .bot import TeamVoteView, run_ai_players
+        
+        channel = self.bot.get_channel(self.game.channel_id)
+        if self.game.propose_team(interaction.user.id, team_user_ids):
+            team_names = [p.username for p in self.game.players if p.user_id in team_user_ids]
+            embed = discord.Embed(
+                title=f"Round {self.game.current_round} - Team Proposal",
+                description=f"**{interaction.user.display_name}** proposes:\n{', '.join(team_names)}",
+                color=discord.Color.gold()
+            )
+            view = TeamVoteView(self.game, self.bot)
+            await channel.send(embed=embed, view=view)
+            await run_ai_players(self.game)
+        else:
+            # Fallback for invalid proposal, though UI should prevent this.
+            await interaction.followup.send("Invalid team proposal!", ephemeral=True)
+
+class AssassinateView(discord.ui.View):
+    """View for the Assassin to choose a target via DM."""
+    def __init__(self, game: AvalonGame, bot):
+        super().__init__(timeout=180)
+        self.game = game
+        self.bot = bot
+        
+        player_options = [
+            discord.SelectOption(label=p.username, value=str(p.user_id))
+            for p in self.game.players if p.is_good()
+        ]
+        
+        self.select_menu = discord.ui.Select(
+            placeholder="Select your target for assassination...",
+            options=player_options,
+        )
+        self.select_menu.callback = self.on_assassin_select
+        self.add_item(self.select_menu)
+
+    async def on_assassin_select(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        
+        target_id = int(self.select_menu.values[0])
+        
+        # Get member object to display name
+        guild = self.bot.get_channel(self.game.channel_id).guild
+        target_member = guild.get_member(target_id) or await guild.fetch_member(target_id)
+
+        # Disable the view in the DM
+        await interaction.message.edit(content=f"You have chosen to assassinate **{target_member.display_name}**.", view=None)
+
+        # Announce the result in the main game channel
+        from .bot import send_game_over_message, cleanup_game
+
+        channel = self.bot.get_channel(self.game.channel_id)
+        if self.game.assassinate(interaction.user.id, target_id):
+            if self.game.is_assassination_successful(target_id):
+                result = f"🗡️ **{target_member.display_name}** was Merlin! The Minions of Mordred win!"
+                color = discord.Color.red()
+            else:
+                result = f"🛡️ **{target_member.display_name}** was not Merlin! The Servants of Arthur win!"
+                color = discord.Color.blue()
+            
+            embed = discord.Embed(title="Assassination Result", description=result, color=color)
+            await channel.send(embed=embed)
+            
+            await send_game_over_message(self.game, self.bot)
+            cleanup_game(self.game)
+
+
 def create_lobby_embed(game: AvalonGame) -> discord.Embed:
     """Create the lobby embed."""
     embed = discord.Embed(
@@ -414,30 +508,6 @@ async def send_role_dms(game: AvalonGame, bot):
                 f"⚠️ Could not send role information via DM to: {', '.join(failed_mentions)}\n"
                 f"Please enable DMs from server members to receive your role."
             )
-
-
-async def send_assassination_message(game: AvalonGame, bot):
-    """Send assassination prompt to the Assassin."""
-    try:
-        channel = bot.get_channel(game.channel_id)
-        if not channel or not hasattr(channel, 'guild') or not game.assassin_id:
-            return
-        guild = channel.guild
-        
-        assassin = guild.get_member(game.assassin_id) or await guild.fetch_member(game.assassin_id)
-
-        if assassin:
-            embed = discord.Embed(
-                title="🗡️ Assassination Phase",
-                description="The good team has completed 3 missions! You must now guess who Merlin is to win the game for evil.\n\nUse `/assassinate @player` in the game channel.",
-                color=discord.Color.red()
-            )
-            await assassin.send(embed=embed)
-    except discord.Forbidden:
-        # Fallback: ping Assassin in channel if DMs blocked
-        channel = bot.get_channel(game.channel_id)
-        if channel and game.assassin_id:
-            await channel.send(f"<@{game.assassin_id}>, you are the Assassin. Use `/assassinate @player` here.")
 
 
 async def send_game_over_message(game: AvalonGame, bot):

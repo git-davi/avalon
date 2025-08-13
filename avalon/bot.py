@@ -16,7 +16,8 @@ from .config import TWO_FAIL_MISSIONS
 from .views import (
     JoinGameView, TeamVoteView, GameView, MissionVoteView,
     create_lobby_embed, create_game_embed, create_role_embed,
-    send_role_dms, send_assassination_message, send_game_over_message
+    send_role_dms, send_game_over_message,
+    ProposeTeamView, AssassinateView
 )
 
 # Load environment variables
@@ -113,103 +114,6 @@ async def avalon_start(interaction: discord.Interaction):
     view = JoinGameView(game, active_games)
     
     await interaction.followup.send(embed=embed, view=view)
-
-
-@bot.tree.command(name="propose", description="Propose a team for the current mission")
-async def propose_team(interaction: discord.Interaction, 
-                      player1: discord.Member,
-                      player2: discord.Member = None,
-                      player3: discord.Member = None,
-                      player4: discord.Member = None,
-                      player5: discord.Member = None):
-    """Propose a team for the mission."""
-    await interaction.response.defer()
-    
-    channel_id = interaction.channel_id
-    
-    if channel_id not in active_games:
-        await interaction.followup.send("No active game in this channel!", ephemeral=True)
-        return
-    
-    game = active_games[channel_id]
-    
-    if game.state != GameState.TEAM_PROPOSAL:
-        await interaction.followup.send("It's not time for team proposals!", ephemeral=True)
-        return
-    
-    if game.get_current_leader().user_id != interaction.user.id:
-        await interaction.followup.send("You are not the current leader!", ephemeral=True)
-        return
-    
-    # Collect proposed team
-    proposed_members = [player1]
-    if player2: proposed_members.append(player2)
-    if player3: proposed_members.append(player3)
-    if player4: proposed_members.append(player4)
-    if player5: proposed_members.append(player5)
-    
-    team_user_ids = [member.id for member in proposed_members]
-    
-    if game.propose_team(interaction.user.id, team_user_ids):
-        # Create team voting embed
-        team_names = [member.display_name for member in proposed_members]
-        embed = discord.Embed(
-            title=f"Round {game.current_round} - Team Proposal",
-            description=f"**{interaction.user.display_name}** proposes:\n{', '.join(team_names)}",
-            color=discord.Color.gold()
-        )
-        
-        view = TeamVoteView(game, bot)
-        await interaction.followup.send(embed=embed, view=view)
-        
-        await run_ai_players(game)
-    else:
-        await interaction.followup.send("Invalid team proposal!", ephemeral=True)
-
-
-@bot.tree.command(name="assassinate", description="Attempt to assassinate Merlin (Assassin only)")
-async def assassinate(interaction: discord.Interaction, target: discord.Member):
-    """Assassinate a player (Assassin only)."""
-    await interaction.response.defer()
-    
-    channel_id = interaction.channel_id
-    
-    if channel_id not in active_games:
-        await interaction.followup.send("No active game in this channel!", ephemeral=True)
-        return
-    
-    game = active_games[channel_id]
-    
-    if game.state != GameState.ASSASSINATION:
-        await interaction.followup.send("It's not time for assassination!", ephemeral=True)
-        return
-    
-    if game.assassin_id != interaction.user.id:
-        await interaction.followup.send("Only the Assassin can use this command!", ephemeral=True)
-        return
-    
-    if game.assassinate(interaction.user.id, target.id):
-        # Determine the outcome
-        if game.is_assassination_successful(target.id):
-            result = f"🗡️ **{target.display_name}** was Merlin! The Minions of Mordred win!"
-            game.state = GameState.FINISHED
-        else:
-            result = f"🛡️ **{target.display_name}** was not Merlin! The Servants of Arthur win!"
-            game.state = GameState.FINISHED
-        
-        embed = discord.Embed(
-            title="Assassination Result",
-            description=result,
-            color=discord.Color.red() if game.is_assassination_successful(target.id) else discord.Color.blue()
-        )
-        
-        await interaction.followup.send(embed=embed)
-        
-        # Send final game over message and clean up
-        await send_game_over_message(game, bot)
-        cleanup_game(game)
-    else:
-        await interaction.followup.send("Invalid assassination attempt!", ephemeral=True)
 
 
 def cleanup_game(game: AvalonGame):
@@ -405,6 +309,56 @@ async def send_mission_votes(game: AvalonGame):
     await run_ai_players(game)
 
 
+async def send_proposal_interface(game: AvalonGame):
+    """Send the team proposal interface to the current leader."""
+    leader = game.get_current_leader()
+    if leader.is_ai:
+        return
+        
+    try:
+        member = bot.get_user(leader.user_id)
+        if not member:
+            guild = bot.get_channel(game.channel_id).guild
+            member = await guild.fetch_member(leader.user_id)
+        
+        if member:
+            view = ProposeTeamView(game, bot)
+            team_size = game.get_mission_size()
+            await member.send(
+                f"You are the leader for **Round {game.current_round}**. Please select **{team_size}** players for the mission.",
+                view=view
+            )
+    except discord.Forbidden:
+        channel = bot.get_channel(game.channel_id)
+        await channel.send(f"👑 <@{leader.user_id}>, it's your turn to propose a team, but I couldn't send you a DM. Please enable DMs from server members.")
+    except Exception as e:
+        logger.error(f"Failed to send proposal interface to {leader.username}: {e}")
+
+async def send_assassination_interface(game: AvalonGame):
+    """Send the assassination interface to the assassin."""
+    assassin = next((p for p in game.players if p.role == "ASSASSIN"), None)
+    if not assassin or assassin.is_ai:
+        return
+
+    try:
+        member = bot.get_user(assassin.user_id)
+        if not member:
+            guild = bot.get_channel(game.channel_id).guild
+            member = await guild.fetch_member(assassin.user_id)
+        
+        if member:
+            view = AssassinateView(game, bot)
+            await member.send(
+                "The Servants of Arthur have completed 3 missions! You must now assassinate Merlin to win.",
+                view=view
+            )
+    except discord.Forbidden:
+        channel = bot.get_channel(game.channel_id)
+        await channel.send(f"🗡️ <@{assassin.user_id}>, it's time to assassinate, but I couldn't send you a DM. Please enable DMs from server members.")
+    except Exception as e:
+        logger.error(f"Failed to send assassination interface to {assassin.username}: {e}")
+
+
 async def process_team_vote_results(game: AvalonGame):
     """Process and announce team vote results."""
     approvals = sum(1 for vote in game.team_votes.values() if vote)
@@ -510,9 +464,11 @@ async def process_mission_vote_results(game: AvalonGame):
         await channel.send(embed=mission_embed)
         
         # Send updated game summary after mission results (unless game is finished)
-        if game.state != GameState.FINISHED:
+        if game.state != GameState.FINISHED and game.state != GameState.ASSASSINATION:
             logger.info(f"Sending game summary after mission results")
             await channel.send(embed=create_game_embed(game), view=GameView(game))
+        elif game.state == GameState.ASSASSINATION:
+            await send_assassination_interface(game)
         else:
             await send_game_over_message(game, bot)
             cleanup_game(game)
@@ -532,6 +488,12 @@ async def run_ai_players(game: AvalonGame):
     
     if game.state == GameState.TEAM_PROPOSAL:
         leader = game.get_current_leader()
+        # If the leader is a human, send them the proposal interface
+        if not leader.is_ai:
+            await send_proposal_interface(game)
+            return # Wait for human leader to act
+
+        # AI leader logic remains the same
         if leader.user_id in ai_players:
             await asyncio.sleep(1)  # Delay for realism
             # AI leader proposes a team
@@ -597,6 +559,9 @@ async def run_ai_players(game: AvalonGame):
                 # Announce the game over
                 await send_game_over_message(game, bot)
                 cleanup_game(game)
+        else:
+            # Send DM to human assassin
+            await send_assassination_interface(game)
 
 
 def run_bot():
