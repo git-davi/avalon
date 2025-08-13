@@ -3,6 +3,8 @@
 import logging
 import discord
 from typing import Dict
+import asyncio
+import random
 
 from .game import AvalonGame, GameState, MissionResult
 from .config import EMOJIS, ROLES, MISSION_SIZES, TWO_FAIL_MISSIONS
@@ -266,6 +268,7 @@ class ProposeTeamView(discord.ui.View):
             )
             view = TeamVoteView(self.game, self.bot)
             await channel.send(embed=embed, view=view)
+            # Now trigger AI voting
             await run_ai_players(self.game)
         else:
             await interaction.followup.send("Invalid team proposal!", ephemeral=True)

@@ -483,6 +483,10 @@ async def run_ai_players(game: AvalonGame):
     """Run the AI players' decisions."""
     if game.channel_id not in active_ai_players:
         return
+        
+    # Prevent race conditions by checking game state
+    if game.state not in [GameState.TEAM_PROPOSAL, GameState.TEAM_VOTING, GameState.MISSION, GameState.ASSASSINATION]:
+        return
 
     ai_players = active_ai_players[game.channel_id]
     
