@@ -16,7 +16,7 @@ from .config import TWO_FAIL_MISSIONS
 from .views import (
     JoinGameView, TeamVoteView, GameView, MissionVoteView,
     create_lobby_embed, create_game_embed, create_role_embed,
-    send_role_dms, send_game_over_message,
+    send_role_dms, send_game_over_message, send_roles_banner,
     ProposeTeamView, AssassinateView
 )
 
@@ -43,6 +43,22 @@ bot = commands.Bot(command_prefix='!', intents=intents)
 
 # Store active games by channel ID
 active_games: Dict[int, AvalonGame] = {}
+active_games_lock = asyncio.Lock()
+
+# Per-channel locks to avoid race conditions during game creation and critical flows
+active_channel_locks: Dict[int, asyncio.Lock] = {}
+_locks_guard = asyncio.Lock()
+
+async def get_channel_lock(channel_id: int) -> asyncio.Lock:
+    """Get or create a per-channel asyncio.Lock in a race-free manner."""
+    lock = active_channel_locks.get(channel_id)
+    if lock is None:
+        async with _locks_guard:
+            lock = active_channel_locks.get(channel_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                active_channel_locks[channel_id] = lock
+    return lock
 
 
 @bot.event
@@ -95,33 +111,65 @@ async def avalon_start(interaction: discord.Interaction):
     
     channel_id = interaction.channel_id
     logger.info(f"Game start requested by {interaction.user.display_name} in channel {channel_id}")
-    
-    if channel_id in active_games:
-        logger.warning(f"Game start failed - already active game in channel {channel_id}")
-        await interaction.followup.send("There's already an active game in this channel!", ephemeral=True)
-        return
-    
-    # Create new game
-    game = AvalonGame(channel_id, interaction.user.id)
-    active_games[channel_id] = game
-    
-    # Add the host as the first player
-    game.add_player(interaction.user.id, interaction.user.display_name)
-    logger.info(f"New game created in channel {channel_id}, host: {interaction.user.display_name}")
-    
-    # Create and send lobby embed
-    embed = create_lobby_embed(game)
-    view = JoinGameView(game, active_games)
-    
-    await interaction.followup.send(embed=embed, view=view)
+    # Guard against concurrent game creation in this channel
+    channel_lock = await get_channel_lock(channel_id)
+    async with channel_lock:
+        if channel_id in active_games:
+            logger.warning(f"Game start failed - already active game in channel {channel_id}")
+            await interaction.followup.send("There's already an active game in this channel!", ephemeral=True)
+            return
+        
+        # Create new game
+        game = AvalonGame(channel_id, interaction.user.id)
+        async with active_games_lock:
+            active_games[channel_id] = game
+        
+        # Add the host as the first player
+        await game.add_player(interaction.user.id, interaction.user.display_name)
+        logger.info(f"New game created in channel {channel_id}, host: {interaction.user.display_name}")
+        
+        # Create and send lobby embed
+        embed = create_lobby_embed(game)
+        view = JoinGameView(game, active_games)
+        
+        await interaction.followup.send(embed=embed, view=view)
 
 
-def cleanup_game(game: AvalonGame):
+@bot.tree.command(name="avalon_abort", description="Abort the current Avalon game (host only)")
+async def avalon_abort(interaction: discord.Interaction):
+    """Abort the current game if requested by the host."""
+    await interaction.response.defer(ephemeral=True)
+
+    channel_id = interaction.channel_id
+    channel_lock = await get_channel_lock(channel_id)
+    async with channel_lock:
+        async with active_games_lock:
+            game = active_games.get(channel_id)
+
+        if not game:
+            await interaction.followup.send("No active game in this channel.", ephemeral=True)
+            return
+
+        if interaction.user.id != game.host_id:
+            await interaction.followup.send("Only the game creator can abort the game.", ephemeral=True)
+            return
+
+        # Announce and cleanup
+        channel = bot.get_channel(channel_id)
+        if channel:
+            await channel.send(f"⛔ Game aborted by <@{interaction.user.id}>.")
+        await cleanup_game(game)
+
+    await interaction.followup.send("Game aborted.", ephemeral=True)
+
+async def cleanup_game(game: AvalonGame):
     """Clean up a game from the active lists."""
-    if game.channel_id in active_games:
-        del active_games[game.channel_id]
-    if game.channel_id in active_ai_players:
-        del active_ai_players[game.channel_id]
+    async with active_games_lock:
+        if game.channel_id in active_games:
+            del active_games[game.channel_id]
+    async with active_ai_players_lock:
+        if game.channel_id in active_ai_players:
+            del active_ai_players[game.channel_id]
     logger.info(f"Game in channel {game.channel_id} has ended and been cleaned up.")
 
 
@@ -155,24 +203,27 @@ if DEBUG_MODE:
         """Debug command to add bot players for testing."""
         await interaction.response.defer(ephemeral=True)
         channel_id = interaction.channel_id
-        if channel_id not in active_games:
-            await interaction.followup.send("No active game in this channel.")
-            return
-        
-        game = active_games[channel_id]
+        async with active_games_lock:
+            if channel_id not in active_games:
+                await interaction.followup.send("No active game in this channel.")
+                return
+            game = active_games[channel_id]
+
         if game.state != GameState.LOBBY:
             await interaction.followup.send("Can only add bots during lobby phase.")
             return
         
-        if channel_id not in active_ai_players:
-            active_ai_players[channel_id] = {}
+        async with active_ai_players_lock:
+            if channel_id not in active_ai_players:
+                active_ai_players[channel_id] = {}
         
         added = 0
         for i in range(count):
             fake_id = 999900 + i  # Use fake IDs for test players
-            if game.add_player(fake_id, f"TestBot{i+1}", is_ai=True):
+            if await game.add_player(fake_id, f"TestBot{i+1}", is_ai=True):
                 player = next(p for p in game.players if p.user_id == fake_id)
-                active_ai_players[channel_id][fake_id] = AIPlayer(game, player)
+                async with active_ai_players_lock:
+                    active_ai_players[channel_id][fake_id] = AIPlayer(game, player)
                 added += 1
         
         logger.debug(f"Added {added} test bots to game in channel {channel_id}")
@@ -192,15 +243,88 @@ if DEBUG_MODE:
             await interaction.followup.send("Need at least 5 players to start.", ephemeral=True)
             return
         
-        game.assign_roles()
+        async with game.lock:
+            game.assign_roles()
         logger.debug(f"Force started game in channel {channel_id}")
         
         # Send role information via DMs (skip for test bots)
         await send_role_dms(game, bot)
+        # Post roles banner once
+        await send_roles_banner(game, bot)
         
         await interaction.followup.send("Game force started!", ephemeral=True)
         
         await run_ai_players(game)
+
+    @bot.tree.command(name="debug_force_good_win", description="[DEBUG] Force good to 3 mission successes and enter assassination phase")
+    async def debug_force_good_win(interaction: discord.Interaction):
+        """Force the game into the assassination phase as if good completed 3 missions."""
+        await interaction.response.defer(ephemeral=True)
+        channel_id = interaction.channel_id
+        async with active_games_lock:
+            if channel_id not in active_games:
+                await interaction.followup.send("No active game in this channel.", ephemeral=True)
+                return
+            game = active_games[channel_id]
+
+        async with game.lock:
+            # Ensure roles assigned; if not, assign roles to proceed
+            if game.state == GameState.LOBBY:
+                game.assign_roles()
+            # Mark three missions as success and transition to assassination
+            from .game import MissionResult
+            successes = 0
+            for i in range(len(game.missions)):
+                if successes < 3:
+                    game.missions[i] = MissionResult.SUCCESS
+                    successes += 1
+            game.state = GameState.ASSASSINATION
+            # Ensure proposal/vote sequences do not interfere
+            game.mission_results_processed_sequence = game.mission_vote_sequence
+
+        # Post summary and prompt assassin via DM
+        channel = bot.get_channel(channel_id)
+        if channel:
+            await channel.send(embed=create_game_embed(game), view=GameView(game))
+        await send_assassination_interface(game)
+        await interaction.followup.send("Game set to assassination phase (good completed 3 missions).", ephemeral=True)
+        # Trigger AI immediately if the assassin is a bot
+        await run_ai_players(game)
+
+    @bot.tree.command(name="debug_become_assassin", description="[DEBUG] Swap your role with the current Assassin")
+    async def debug_become_assassin(interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        channel_id = interaction.channel_id
+        async with active_games_lock:
+            if channel_id not in active_games:
+                await interaction.followup.send("No active game in this channel.", ephemeral=True)
+                return
+            game = active_games[channel_id]
+        async with game.lock:
+            if game.state == GameState.LOBBY:
+                await interaction.followup.send("Game not started yet.", ephemeral=True)
+                return
+            invoker_id = interaction.user.id
+            invoker_player = next((p for p in game.players if p.user_id == invoker_id), None)
+            if not invoker_player:
+                await interaction.followup.send("You are not part of this game.", ephemeral=True)
+                return
+            current_assassin = next((p for p in game.players if p.user_id == game.assassin_id), None)
+            if not current_assassin:
+                await interaction.followup.send("No assassin found in this game.", ephemeral=True)
+                return
+            if current_assassin.user_id == invoker_id:
+                await interaction.followup.send("You are already the assassin.", ephemeral=True)
+                return
+            # Swap roles and teams
+            invoker_role = invoker_player.role
+            invoker_team = invoker_player.team
+            invoker_player.role = "ASSASSIN"
+            invoker_player.team = "evil"
+            game.assassin_id = invoker_player.user_id
+            current_assassin.role = invoker_role or "MINION"
+            current_assassin.team = (invoker_team or "evil") if invoker_role else "evil"
+        await interaction.followup.send("Role swapped. You are now the Assassin.", ephemeral=True)
     
     @bot.tree.command(name="debug_propose", description="[DEBUG] Propose a team using player names")
     async def debug_propose_team(interaction: discord.Interaction, 
@@ -238,7 +362,10 @@ if DEBUG_MODE:
                 await interaction.followup.send(f"Player '{name}' not found!")
                 return
         
-        if game.propose_team(interaction.user.id, team_user_ids):
+        async with game.lock:
+            proposal_success = game.propose_team(interaction.user.id, team_user_ids)
+            
+        if proposal_success:
             # Create team voting embed
             embed = discord.Embed(
                 title=f"Round {game.current_round} - Team Proposal",
@@ -284,10 +411,18 @@ if DEBUG_MODE:
 
 # Store active AI players by channel ID
 active_ai_players: Dict[int, Dict[int, 'AIPlayer']] = {}
+active_ai_players_lock = asyncio.Lock()
 
 
 async def send_mission_votes(game: AvalonGame):
     """Send mission vote buttons to all players on the team."""
+    # Guard against duplicate DM sends for the same mission voting sequence
+    async with game.lock:
+        current_sequence = game.mission_vote_sequence
+        if game.mission_dm_sent_sequence == current_sequence:
+            return
+        game.mission_dm_sent_sequence = current_sequence
+
     channel = bot.get_channel(game.channel_id)
     if not channel or not hasattr(channel, 'guild'):
         logger.error(f"Could not find guild for game in channel {game.channel_id}")
@@ -306,7 +441,7 @@ async def send_mission_votes(game: AvalonGame):
             if channel:
                 await channel.send(f"<@{user_id}>, I could not send you your mission vote. Please enable DMs from server members.")
     
-    await run_ai_players(game)
+    # Do not trigger AI here; the orchestrator handles it
 
 
 async def send_proposal_interface(game: AvalonGame):
@@ -314,7 +449,13 @@ async def send_proposal_interface(game: AvalonGame):
     leader = game.get_current_leader()
     if leader.is_ai:
         return
-        
+    # Ensure we only prompt once per proposal phase
+    async with game.lock:
+        current_sequence = game.proposal_phase_sequence
+        if game.proposal_prompted_sequence == current_sequence:
+            return
+        game.proposal_prompted_sequence = current_sequence
+
     try:
         member = bot.get_user(leader.user_id)
         if not member:
@@ -340,6 +481,12 @@ async def send_assassination_interface(game: AvalonGame):
     if not assassin or assassin.is_ai:
         return
 
+    # Ensure we only prompt once per assassination phase
+    async with game.lock:
+        if game.assassination_prompt_sent:
+            return
+        game.assassination_prompt_sent = True
+
     try:
         member = bot.get_user(assassin.user_id)
         if not member:
@@ -361,6 +508,16 @@ async def send_assassination_interface(game: AvalonGame):
 
 async def process_team_vote_results(game: AvalonGame):
     """Process and announce team vote results."""
+    # Idempotency guard per team voting attempt
+    async with game.lock:
+        current_sequence = game.team_vote_sequence
+        if game.team_results_processed_sequence == current_sequence:
+            return
+        # Only allow processing once all votes are in or state transitioned
+        if game.state not in [GameState.MISSION, GameState.TEAM_PROPOSAL, GameState.FINISHED]:
+            return
+        game.team_results_processed_sequence = current_sequence
+
     approvals = sum(1 for vote in game.team_votes.values() if vote)
     rejections = len(game.team_votes) - approvals
     
@@ -417,7 +574,7 @@ async def process_team_vote_results(game: AvalonGame):
             await channel.send(embed=create_game_embed(game), view=GameView(game))
         elif game.state == GameState.FINISHED:
             await send_game_over_message(game, bot)
-            cleanup_game(game)
+            await cleanup_game(game)
     
     # Trigger AI for the next phase
     await run_ai_players(game)
@@ -426,6 +583,17 @@ async def process_team_vote_results(game: AvalonGame):
 async def process_mission_vote_results(game: AvalonGame):
     """Process and announce mission vote results."""
     logger.info(f"Processing mission vote results (current_round: {game.current_round}, state: {game.state})")
+    # Idempotency guard per mission voting attempt
+    async with game.lock:
+        current_sequence = game.mission_vote_sequence
+        if game.mission_results_processed_sequence == current_sequence:
+            return
+        # Only allow processing once all votes are in or state transitioned
+        if game.state not in [GameState.TEAM_PROPOSAL, GameState.ASSASSINATION, GameState.FINISHED]:
+            # state should have transitioned in _process_mission_vote
+            return
+        game.mission_results_processed_sequence = current_sequence
+
     fails = sum(1 for vote in game.mission_votes.values() if not vote)
     successes = len(game.mission_votes) - fails
     
@@ -463,15 +631,17 @@ async def process_mission_vote_results(game: AvalonGame):
         logger.info(f"Sending mission results embed for round {completed_round}")
         await channel.send(embed=mission_embed)
         
-        # Send updated game summary after mission results (unless game is finished)
-        if game.state != GameState.FINISHED and game.state != GameState.ASSASSINATION:
+        # If moving to assassination, do NOT finish the game yet; prompt assassin via DM
+        if game.state == GameState.ASSASSINATION:
+            await channel.send(embed=create_game_embed(game), view=GameView(game))
+            await send_assassination_interface(game)
+        elif game.state == GameState.FINISHED:
+            await send_game_over_message(game, bot)
+            await cleanup_game(game)
+        else:
+            # Send updated game summary for next round
             logger.info(f"Sending game summary after mission results")
             await channel.send(embed=create_game_embed(game), view=GameView(game))
-        elif game.state == GameState.ASSASSINATION:
-            await send_assassination_interface(game)
-        else:
-            await send_game_over_message(game, bot)
-            cleanup_game(game)
     else:
         logger.error(f"Could not find channel {game.channel_id} for mission results")
             
@@ -481,91 +651,161 @@ async def process_mission_vote_results(game: AvalonGame):
 
 async def run_ai_players(game: AvalonGame):
     """Run the AI players' decisions."""
-    if game.channel_id not in active_ai_players:
-        return
-        
-    # Prevent race conditions by checking game state
-    if game.state not in [GameState.TEAM_PROPOSAL, GameState.TEAM_VOTING, GameState.MISSION, GameState.ASSASSINATION]:
-        return
-
-    ai_players = active_ai_players[game.channel_id]
+    async with active_ai_players_lock:
+        if game.channel_id not in active_ai_players:
+            return
     
-    if game.state == GameState.TEAM_PROPOSAL:
-        leader = game.get_current_leader()
-        # If the leader is a human, send them the proposal interface
-        if not leader.is_ai:
-            await send_proposal_interface(game)
-            return # Wait for human leader to act
+    # Prevent race conditions and re-entrancy
+    async with game.lock:
+        if (game.state not in [GameState.TEAM_PROPOSAL, GameState.TEAM_VOTING, GameState.MISSION, GameState.ASSASSINATION] 
+            or game.ai_running):
+            return
+        game.ai_running = True
 
-        # AI leader logic remains the same
-        if leader.user_id in ai_players:
-            await asyncio.sleep(1)  # Delay for realism
-            # AI leader proposes a team
-            team_size = game.get_mission_size()
-            other_players = [p.user_id for p in game.players if p.user_id != leader.user_id]
-            if len(other_players) >= team_size - 1:
-                proposed_team = random.sample(other_players, team_size - 1)
-                proposed_team.append(leader.user_id)
-                logger.debug(f"AI leader {leader.username} proposing team for round {game.current_round}")
-                if game.propose_team(leader.user_id, proposed_team):
+    try:
+        async with active_ai_players_lock:
+            ai_players = dict(active_ai_players[game.channel_id])
+
+        # Snapshot loop that can progress phases; re-check state after sleeps
+        while True:
+            state = game.state
+            if state == GameState.TEAM_PROPOSAL:
+                leader = game.get_current_leader()
+                if not leader.is_ai:
+                    await send_proposal_interface(game)
+                    break
+
+                # AI leader proposes a team
+                await asyncio.sleep(1)
+                async with game.lock:
+                    if game.state != GameState.TEAM_PROPOSAL:
+                        continue
+                    success = False
+                    proposed_team = []
+                    team_size = game.get_mission_size()
+                    other_players = [p.user_id for p in game.players if p.user_id != leader.user_id]
+                    if len(other_players) >= team_size - 1:
+                        proposed_team = random.sample(other_players, team_size - 1)
+                        proposed_team.append(leader.user_id)
+                        logger.debug(f"AI leader {leader.username} proposing team for round {game.current_round}")
+                        success = game.propose_team(leader.user_id, proposed_team)
+                if success:
                     team_names = [next(p.username for p in game.players if p.user_id == uid) for uid in proposed_team]
                     embed = discord.Embed(
                         title=f"Round {game.current_round} - Team Proposal",
                         description=f"**{leader.username}** proposes:\n{', '.join(team_names)}",
                         color=discord.Color.gold()
                     )
-                    
                     channel = bot.get_channel(game.channel_id)
                     if channel:
                         view = TeamVoteView(game, bot)
                         await channel.send(embed=embed, view=view)
-                        # Now trigger AI voting
-                        await run_ai_players(game)
+                # Continue to allow voting to proceed in the same orchestrator loop
+                continue
 
-    elif game.state == GameState.TEAM_VOTING:
-        await asyncio.sleep(1)
-        
-        logger.debug(f"AI players voting on team. Current votes: {len(game.team_votes)}/{len(game.players)}")
-        
-        for player in game.players:
-            if player.user_id in ai_players and player.user_id not in game.team_votes:
-                decision = ai_players[player.user_id].decide_team_proposal()
-                game.vote_team(player.user_id, decision)
-                vote_text = "approve" if decision else "reject"
-                logger.debug(f"AI player {player.username} voted: {vote_text}")
-        
-        if len(game.team_votes) == len(game.players):
-            await process_team_vote_results(game)
+            elif state == GameState.TEAM_VOTING:
+                await asyncio.sleep(1)
+                logger.debug(f"AI players voting on team. Current votes: {len(game.team_votes)}/{len(game.players)}")
+                async with game.lock:
+                    if game.state != GameState.TEAM_VOTING:
+                        continue
+                    should_process_any = False
+                    for player in game.players:
+                        if player.user_id in ai_players and player.user_id not in game.team_votes:
+                            decision = ai_players[player.user_id].decide_team_proposal()
+                            success, should_process = game.vote_team(player.user_id, decision)
+                            if should_process:
+                                should_process_any = True
+                            vote_text = "approve" if decision else "reject"
+                            logger.debug(f"AI player {player.username} voted: {vote_text}")
+                    all_in = len(game.team_votes) == len(game.players)
+                if all_in:
+                    await process_team_vote_results(game)
+                # Continue to the next phase
+                continue
 
-    elif game.state == GameState.MISSION:
-        await asyncio.sleep(2)
-        
-        logger.debug(f"AI players voting on mission. Current votes: {len(game.mission_votes)}/{len(game.proposed_team)}")
-        
-        for player_id in game.proposed_team:
-            if player_id in ai_players and player_id not in game.mission_votes:
-                player = next(p for p in game.players if p.user_id == player_id)
-                decision = ai_players[player_id].decide_mission_vote()
-                game.vote_mission(player_id, decision)
-                vote_text = "success" if decision else "fail"
-                logger.debug(f"AI player {player.username} voted: {vote_text}")
-        
-        if len(game.mission_votes) == len(game.proposed_team):
-            logger.info(f"All mission votes collected, processing results (current_round: {game.current_round}, state: {game.state})")
-            await process_mission_vote_results(game)
+            elif state == GameState.MISSION:
+                await asyncio.sleep(2)
+                logger.debug(f"AI players voting on mission. Current votes: {len(game.mission_votes)}/{len(game.proposed_team)}")
+                async with game.lock:
+                    if game.state != GameState.MISSION:
+                        continue
+                    should_process_any = False
+                    for player_id in list(game.proposed_team):
+                        if player_id in ai_players and player_id not in game.mission_votes:
+                            player = next(p for p in game.players if p.user_id == player_id)
+                            decision = ai_players[player_id].decide_mission_vote()
+                            success, should_process = game.vote_mission(player_id, decision)
+                            if should_process:
+                                should_process_any = True
+                            vote_text = "success" if decision else "fail"
+                            logger.debug(f"AI player {player.username} voted: {vote_text}")
+                    all_in = len(game.mission_votes) == len(game.proposed_team)
+                if all_in:
+                    logger.info(f"All mission votes collected, processing results (current_round: {game.current_round}, state: {game.state})")
+                    await process_mission_vote_results(game)
+                # Continue to potential next phase
+                continue
 
-    elif game.state == GameState.ASSASSINATION:
-        assassin_id = game.assassin_id
-        if assassin_id in ai_players:
-            await asyncio.sleep(1)
-            target_id = ai_players[assassin_id].decide_assassination_target()
-            if game.assassinate(assassin_id, target_id):
-                # Announce the game over
-                await send_game_over_message(game, bot)
-                cleanup_game(game)
-        else:
-            # Send DM to human assassin
-            await send_assassination_interface(game)
+            elif state == GameState.ASSASSINATION:
+                assassin_id = game.assassin_id
+                if assassin_id in ai_players:
+                    await asyncio.sleep(1)
+                    async with game.lock:
+                        if game.state != GameState.ASSASSINATION:
+                            continue
+                        target_id = ai_players[assassin_id].decide_assassination_target()
+                        try:
+                            assassin_name = next(p.username for p in game.players if p.user_id == assassin_id)
+                            target_name = next(p.username for p in game.players if p.user_id == target_id)
+                            logger.info(f"AI Assassin {assassin_name} targets {target_name} ({target_id})")
+                        except Exception:
+                            logger.info(f"AI Assassin {assassin_id} targets {target_id}")
+                        success = game.assassinate(assassin_id, target_id)
+                    if success:
+                        # Announce the result publicly with role reveal
+                        channel = bot.get_channel(game.channel_id)
+                        if channel:
+                            try:
+                                guild = channel.guild if hasattr(channel, 'guild') else None
+                                target_member = None
+                                if guild:
+                                    try:
+                                        target_member = guild.get_member(target_id) or await guild.fetch_member(target_id)
+                                    except discord.NotFound:
+                                        target_member = None
+                                # Determine role name
+                                from .config import ROLES as ROLE_DEFS
+                                target_player = next((p for p in game.players if p.user_id == target_id), None)
+                                assassin_player = next((p for p in game.players if p.user_id == assassin_id), None)
+                                role_name = ROLE_DEFS[target_player.role]["name"] if target_player and target_player.role else "Unknown"
+                                assassin_display = assassin_player.username if assassin_player else str(assassin_id)
+                                if game.is_assassination_successful(target_id):
+                                    result = f"🗡️ {assassin_display} killed **{target_member.display_name if target_member else (target_player.username if target_player else str(target_id))}**, who was Merlin! The Minions of Mordred win!"
+                                    color = discord.Color.red()
+                                else:
+                                    result = f"🛡️ {assassin_display} killed **{target_member.display_name if target_member else (target_player.username if target_player else str(target_id))}**, who was not Merlin. The Servants of Arthur win!"
+                                    color = discord.Color.blue()
+                                embed = discord.Embed(title="Assassination Result", description=result, color=color)
+                                name_display = target_member.display_name if target_member else (target_player.username if target_player else str(target_id))
+                                embed.add_field(name="Killed Player", value=f"{name_display} — {role_name}", inline=False)
+                                embed.add_field(name="Assassin", value=assassin_display, inline=False)
+                                await channel.send(embed=embed)
+                            except Exception as e:
+                                logger.error(f"Failed to announce AI assassination: {e}")
+                        # Announce the game over
+                        await send_game_over_message(game, bot)
+                        await cleanup_game(game)
+                else:
+                    # Send DM to human assassin
+                    await send_assassination_interface(game)
+                break
+
+            else:
+                break
+    finally:
+        async with game.lock:
+            game.ai_running = False
 
 
 def run_bot():

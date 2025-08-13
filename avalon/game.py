@@ -1,6 +1,7 @@
 """Game logic for The Resistance: Avalon Discord Bot."""
 
 import random
+import asyncio
 from enum import Enum
 from typing import List, Dict, Optional, Set
 from dataclasses import dataclass
@@ -48,6 +49,30 @@ class AvalonGame:
         self.players: List[Player] = []
         self.state = GameState.LOBBY
         
+        # Concurrency & orchestration helpers
+        self.lock: asyncio.Lock = asyncio.Lock()
+        self.ai_running: bool = False
+        
+        # Sequences/flags to coordinate idempotent actions per phase
+        # Team proposal/voting attempts within a round
+        self.proposal_phase_sequence: int = 0
+        self.team_vote_sequence: int = 0
+        self.team_results_processed_sequence: int = 0
+        
+        # Mission voting attempts (once per approved team)
+        self.mission_vote_sequence: int = 0
+        self.mission_results_processed_sequence: int = 0
+        
+        # UI prompt/delivery guards
+        self.proposal_prompted_sequence: int = 0
+        self.mission_dm_sent_sequence: int = 0
+        # Assassination prompt guard to avoid duplicate DM prompts
+        self.assassination_prompt_sent: bool = False
+        # Roles banner guard to ensure it is posted only once per game
+        self.roles_banner_sent: bool = False
+        # Track last assassination target for winner determination
+        self.last_assassination_target_id: Optional[int] = None
+        
         # Game state
         self.current_round = 1
         self.current_leader_index = 0
@@ -64,23 +89,26 @@ class AvalonGame:
         self.merlin_id: Optional[int] = None
         self.assassin_id: Optional[int] = None
         
-    def add_player(self, user_id: int, username: str, is_ai: bool = False) -> bool:
+    async def add_player(self, user_id: int, username: str, is_ai: bool = False) -> bool:
         """Add a player to the game. Returns True if successful."""
-        if len(self.players) >= 10:
-            return False
-        if user_id in [p.user_id for p in self.players]:
-            return False
-        
-        self.players.append(Player(user_id, username, is_ai=is_ai))
-        return True
+        async with self.lock:
+            if len(self.players) >= 10:
+                return False
+            if user_id in [p.user_id for p in self.players]:
+                return False
+            
+            self.players.append(Player(user_id, username, is_ai=is_ai))
+            return True
     
-    def remove_player(self, user_id: int) -> bool:
+    async def remove_player(self, user_id: int) -> bool:
         """Remove a player from the game. Returns True if successful."""
-        if self.state != GameState.LOBBY:
-            return False
-        
-        self.players = [p for p in self.players if p.user_id != user_id]
-        return True
+        async with self.lock:
+            if self.state != GameState.LOBBY:
+                return False
+            
+            initial_player_count = len(self.players)
+            self.players = [p for p in self.players if p.user_id != user_id]
+            return len(self.players) < initial_player_count
     
     def can_start_game(self) -> bool:
         """Check if the game can start (5-10 players)."""
@@ -88,7 +116,8 @@ class AvalonGame:
     
     def assign_roles(self) -> None:
         """Randomly assign roles to all players."""
-        if not self.can_start_game():
+        # Only allow role assignment exactly once from the lobby state
+        if self.state != GameState.LOBBY or not self.can_start_game():
             raise ValueError("Cannot assign roles: invalid player count")
         
         player_count = len(self.players)
@@ -134,6 +163,8 @@ class AvalonGame:
         self.current_leader_index = random.randint(0, len(self.players) - 1)
         
         self.state = GameState.TEAM_PROPOSAL
+        # New proposal phase begins (initial leader must propose)
+        self.proposal_phase_sequence += 1
     
     def get_current_leader(self) -> Player:
         """Get the current leader."""
@@ -156,23 +187,29 @@ class AvalonGame:
         
         self.proposed_team = team_user_ids
         self.team_votes.clear()
+        # New team vote attempt within this round
+        self.team_vote_sequence += 1
         self.state = GameState.TEAM_VOTING
         return True
     
-    def vote_team(self, user_id: int, approve: bool) -> bool:
-        """Vote on the proposed team."""
+    def vote_team(self, user_id: int, approve: bool) -> tuple[bool, bool]:
+        """Vote on the proposed team. Returns (success, should_process_results)."""
         if self.state != GameState.TEAM_VOTING:
-            return False
+            return False, False
         if user_id not in [p.user_id for p in self.players]:
-            return False
+            return False, False
+        # Prevent duplicate/changed votes in the same attempt
+        if user_id in self.team_votes:
+            return False, False
         
         self.team_votes[user_id] = approve
         
         # Check if all votes are in
-        if len(self.team_votes) == len(self.players):
+        should_process = len(self.team_votes) == len(self.players)
+        if should_process:
             self._process_team_vote()
         
-        return True
+        return True, should_process
     
     def _process_team_vote(self) -> None:
         """Process the team vote results."""
@@ -184,6 +221,8 @@ class AvalonGame:
             self.vote_track = 0
             self.mission_votes.clear()
             self.state = GameState.MISSION
+            # Starting a new mission voting sequence
+            self.mission_vote_sequence += 1
         else:
             # Team rejected
             self.vote_track += 1
@@ -195,26 +234,32 @@ class AvalonGame:
                 # Move to next leader
                 self.current_leader_index = (self.current_leader_index + 1) % len(self.players)
                 self.state = GameState.TEAM_PROPOSAL
+                # New proposal phase begins (next leader must propose)
+                self.proposal_phase_sequence += 1
     
-    def vote_mission(self, user_id: int, success: bool) -> bool:
-        """Vote on the mission (success/fail)."""
+    def vote_mission(self, user_id: int, success: bool) -> tuple[bool, bool]:
+        """Vote on the mission (success/fail). Returns (success, should_process_results)."""
         if self.state != GameState.MISSION:
-            return False
+            return False, False
         if user_id not in self.proposed_team:
-            return False
+            return False, False
         
         # Only evil players can vote fail
         player = next(p for p in self.players if p.user_id == user_id)
         if not success and player.is_good():
-            return False
+            return False, False
+        # Prevent duplicate/changed votes in the same mission attempt
+        if user_id in self.mission_votes:
+            return False, False
         
         self.mission_votes[user_id] = success
         
         # Check if all mission votes are in
-        if len(self.mission_votes) == len(self.proposed_team):
+        should_process = len(self.mission_votes) == len(self.proposed_team)
+        if should_process:
             self._process_mission_vote()
         
-        return True
+        return True, should_process
     
     def _process_mission_vote(self) -> None:
         """Process the mission vote results."""
@@ -248,6 +293,8 @@ class AvalonGame:
             self.current_round += 1
             self.current_leader_index = (self.current_leader_index + 1) % len(self.players)
             self.state = GameState.TEAM_PROPOSAL
+            # New proposal phase begins (next round leader must propose)
+            self.proposal_phase_sequence += 1
     
     def assassinate(self, assassin_id: int, target_id: int) -> bool:
         """Attempt to assassinate Merlin."""
@@ -259,13 +306,8 @@ class AvalonGame:
             return False
         
         # Check if the assassin correctly identified Merlin
-        if target_id == self.merlin_id:
-            # Evil wins by assassination
-            pass
-        else:
-            # Good wins (assassination failed)
-            pass
-        
+        self.last_assassination_target_id = target_id
+        # Game ends after assassination decision; winner computed elsewhere
         self.state = GameState.FINISHED
         return True
     
@@ -323,8 +365,10 @@ class AvalonGame:
         elif self.vote_track >= 5:
             return "evil"
         elif good_missions >= 3:
-            # Need to check if assassination happened
-            return "good"  # This will be overridden if Merlin was assassinated
+            # Good completed 3 missions; if assassination succeeded, evil wins
+            if self.last_assassination_target_id is not None and self.is_assassination_successful(self.last_assassination_target_id):
+                return "evil"
+            return "good"
         
         return None
     

@@ -22,14 +22,14 @@ class JoinGameView(discord.ui.View):
     
     @discord.ui.button(label='Join Game', style=discord.ButtonStyle.primary, emoji='➕')
     async def join_game(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.game.add_player(interaction.user.id, interaction.user.display_name):
+        if await self.game.add_player(interaction.user.id, interaction.user.display_name):
             await interaction.response.edit_message(embed=create_lobby_embed(self.game), view=self)
         else:
             await interaction.response.send_message("Could not join the game (already in game or game is full).", ephemeral=True)
     
     @discord.ui.button(label='Leave Game', style=discord.ButtonStyle.secondary, emoji='➖')
     async def leave_game(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.game.remove_player(interaction.user.id):
+        if await self.game.remove_player(interaction.user.id):
             await interaction.response.edit_message(embed=create_lobby_embed(self.game), view=self)
         else:
             await interaction.response.send_message("Could not leave the game.", ephemeral=True)
@@ -42,12 +42,24 @@ class JoinGameView(discord.ui.View):
             await interaction.followup.send("Only the host can start the game.", ephemeral=True)
             return
         
-        if not self.game.can_start_game():
+        # Guard: only allow start from lobby, with valid player count
+        if self.game.state != GameState.LOBBY or not self.game.can_start_game():
             await interaction.followup.send("Need 5-10 players to start the game.", ephemeral=True)
             return
         
+        # Disable this view immediately to prevent double start clicks
+        try:
+            await interaction.message.edit(view=None)
+        except Exception:
+            pass
+
         # Assign roles and start the game
-        self.game.assign_roles()
+        try:
+            async with self.game.lock:
+                self.game.assign_roles()
+        except Exception as e:
+            await interaction.followup.send(str(e), ephemeral=True)
+            return
         
         # Send role information via DMs
         await send_role_dms(self.game, interaction.client)
@@ -64,8 +76,12 @@ class JoinGameView(discord.ui.View):
         if interaction.user.id != self.game.host_id:
             await interaction.response.send_message("Only the host can cancel the game.", ephemeral=True)
             return
+
+        from .bot import active_games_lock
+        async with active_games_lock:
+            if self.game.channel_id in self.active_games:
+                del self.active_games[self.game.channel_id]
         
-        del self.active_games[self.game.channel_id]
         await interaction.response.edit_message(content="Game cancelled.", embed=None, view=None)
 
 
@@ -82,12 +98,15 @@ class TeamVoteView(discord.ui.View):
         from .bot import process_team_vote_results
         
         try:
-            if self.game.vote_team(interaction.user.id, True):
+            async with self.game.lock:
+                success, should_process = self.game.vote_team(interaction.user.id, True)
+                
+            if success:
                 if not interaction.response.is_done():
                     await interaction.response.send_message("You approved the team.", ephemeral=True)
                 
-                # Check if all votes are in and process results
-                if len(self.game.team_votes) == len(self.game.players):
+                # Process results if this was the final vote
+                if should_process:
                     await process_team_vote_results(self.game)
             else:
                 if not interaction.response.is_done():
@@ -108,12 +127,15 @@ class TeamVoteView(discord.ui.View):
         from .bot import process_team_vote_results
         
         try:
-            if self.game.vote_team(interaction.user.id, False):
+            async with self.game.lock:
+                success, should_process = self.game.vote_team(interaction.user.id, False)
+                
+            if success:
                 if not interaction.response.is_done():
                     await interaction.response.send_message("You rejected the team.", ephemeral=True)
                 
-                # Check if all votes are in and process results
-                if len(self.game.team_votes) == len(self.game.players):
+                # Process results if this was the final vote
+                if should_process:
                     await process_team_vote_results(self.game)
             else:
                 if not interaction.response.is_done():
@@ -147,11 +169,15 @@ class MissionVoteView(discord.ui.View):
         from .bot import process_mission_vote_results
         
         try:
-            if self.game.vote_mission(self.user_id, True):
+            async with self.game.lock:
+                success, should_process = self.game.vote_mission(self.user_id, True)
+                
+            if success:
                 if not interaction.response.is_done():
                     await interaction.response.edit_message(content="You voted for the mission to **succeed**.", view=None)
                 
-                if len(self.game.mission_votes) == len(self.game.proposed_team):
+                # Process results if this was the final vote
+                if should_process:
                     await process_mission_vote_results(self.game)
             else:
                 if not interaction.response.is_done():
@@ -171,11 +197,15 @@ class MissionVoteView(discord.ui.View):
         from .bot import process_mission_vote_results
         
         try:
-            if self.game.vote_mission(self.user_id, False):
+            async with self.game.lock:
+                success, should_process = self.game.vote_mission(self.user_id, False)
+                
+            if success:
                 if not interaction.response.is_done():
                     await interaction.response.edit_message(content="You voted for the mission to **fail**.", view=None)
                 
-                if len(self.game.mission_votes) == len(self.game.proposed_team):
+                # Process results if this was the final vote
+                if should_process:
                     await process_mission_vote_results(self.game)
             else:
                 if not interaction.response.is_done():
@@ -259,7 +289,10 @@ class ProposeTeamView(discord.ui.View):
         from .bot import TeamVoteView, run_ai_players
         
         channel = self.bot.get_channel(self.game.channel_id)
-        if self.game.propose_team(interaction.user.id, team_user_ids):
+        async with self.game.lock:
+            proposal_success = self.game.propose_team(interaction.user.id, team_user_ids)
+            
+        if proposal_success:
             team_names = [p.username for p in self.game.players if p.user_id in team_user_ids]
             embed = discord.Embed(
                 title=f"Round {self.game.current_round} - Team Proposal",
@@ -308,27 +341,46 @@ class AssassinateView(discord.ui.View):
         await interaction.response.defer()
         
         target_id = self.selected_target
-        guild = self.bot.get_channel(self.game.channel_id).guild
-        target_member = guild.get_member(target_id) or await guild.fetch_member(target_id)
+        # Determine display for target, supporting AI players that are not Discord members
+        target_player = next((p for p in self.game.players if p.user_id == target_id), None)
+        target_member = None
+        if not (target_player and target_player.is_ai):
+            try:
+                channel = self.bot.get_channel(self.game.channel_id)
+                guild = channel.guild if channel and hasattr(channel, "guild") else None
+                if guild:
+                    target_member = guild.get_member(target_id) or await guild.fetch_member(target_id)
+            except discord.NotFound:
+                target_member = None
+            except Exception:
+                target_member = None
+        target_display = target_member.display_name if target_member else (target_player.username if target_player else str(target_id))
 
-        await interaction.message.edit(content=f"You have chosen to assassinate **{target_member.display_name}**.", view=None)
+        await interaction.message.edit(content=f"You have chosen to assassinate **{target_display}**.", view=None)
 
         from .bot import send_game_over_message, cleanup_game
         
         channel = self.bot.get_channel(self.game.channel_id)
-        if self.game.assassinate(interaction.user.id, target_id):
+        async with self.game.lock:
+            assassinated = self.game.assassinate(interaction.user.id, target_id)
+        if assassinated:
             if self.game.is_assassination_successful(target_id):
-                result = f"🗡️ **{target_member.display_name}** was Merlin! The Minions of Mordred win!"
+                result = f"🗡️ **{target_display}** was Merlin! The Minions of Mordred win!"
                 color = discord.Color.red()
             else:
-                result = f"🛡️ **{target_member.display_name}** was not Merlin! The Servants of Arthur win!"
+                result = f"🛡️ **{target_display}** was not Merlin! The Servants of Arthur win!"
                 color = discord.Color.blue()
             
+            # Reveal killed player's role
+            target_player = target_player or next((p for p in self.game.players if p.user_id == target_id), None)
+            role_name = ROLES[target_player.role]["name"] if target_player and target_player.role else "Unknown"
+
             embed = discord.Embed(title="Assassination Result", description=result, color=color)
+            embed.add_field(name="Killed Player", value=f"{target_display} — {role_name}", inline=False)
             await channel.send(embed=embed)
             
             await send_game_over_message(self.game, self.bot)
-            cleanup_game(self.game)
+            await cleanup_game(self.game)
 
 
 def create_lobby_embed(game: AvalonGame) -> discord.Embed:
@@ -414,13 +466,53 @@ def create_game_embed(game: AvalonGame) -> discord.Embed:
         inline=True
     )
     
+    # Game setup (roles overview) shown every time
+    good_count = sum(1 for p in game.players if p.team == "good")
+    evil_count = sum(1 for p in game.players if p.team == "evil")
+    
+    has_merlin = any(p.role == "MERLIN" for p in game.players)
+    has_percival = any(p.role == "PERCIVAL" for p in game.players)
+    servants = sum(1 for p in game.players if p.role == "SERVANT")
+    
+    has_assassin = any(p.role == "ASSASSIN" for p in game.players)
+    has_morgana = any(p.role == "MORGANA" for p in game.players)
+    has_mordred = any(p.role == "MORDRED" for p in game.players)
+    minions = sum(1 for p in game.players if p.role == "MINION")
+    
+    setup_lines = [
+        f"Good: {good_count}"
+    ]
+    if has_merlin:
+        setup_lines.append("- Merlin — sees evil (except Mordred)")
+    if has_percival:
+        setup_lines.append("- Percival — sees Merlin/Morgana")
+    if servants:
+        setup_lines.append(f"- Servant ×{servants}")
+    
+    setup_lines.append("")
+    setup_lines.append(f"Evil: {evil_count}")
+    if has_assassin:
+        setup_lines.append("- Assassin — kills Merlin")
+    if has_morgana:
+        setup_lines.append("- Morgana — appears as Merlin")
+    if has_mordred:
+        setup_lines.append("- Mordred — hidden from Merlin")
+    if minions:
+        setup_lines.append(f"- Minion ×{minions}")
+    
+    embed.add_field(
+        name="Game Setup",
+        value="\n".join(setup_lines),
+        inline=False
+    )
+    
     # Current phase
     if game.state == GameState.TEAM_PROPOSAL:
         leader = game.get_current_leader()
         team_size = game.get_mission_size()
         embed.add_field(
             name=f"Round {game.current_round} - Team Proposal",
-            value=f"{EMOJIS['crown']} **{leader.username}** must propose a team of **{team_size}** players.\nUse `/propose @player1 @player2 ...`",
+            value=f"{EMOJIS['crown']} **{leader.username}** must propose a team of **{team_size}** players.\nThe leader will receive a DM with buttons to select the team.",
             inline=False
         )
     elif game.state == GameState.TEAM_VOTING:
@@ -440,7 +532,7 @@ def create_game_embed(game: AvalonGame) -> discord.Embed:
     elif game.state == GameState.ASSASSINATION:
         embed.add_field(
             name="Assassination Phase",
-            value="The good team completed 3 missions! The Assassin must now guess who Merlin is.\nAssassin, use `/assassinate @player`",
+            value="The good team completed 3 missions! The Assassin must now guess who Merlin is.\nThe Assassin will receive a DM to choose a target.",
             inline=False
         )
     
@@ -580,4 +672,41 @@ async def send_game_over_message(game: AvalonGame, bot):
         inline=False
     )
     
+    await channel.send(embed=embed)
+
+
+async def send_roles_banner(game: AvalonGame, bot):
+    """Post a one-time banner listing roles and team counts for the game."""
+    # Ensure one-time posting per game
+    async with game.lock:
+        if game.roles_banner_sent:
+            return
+        game.roles_banner_sent = True
+
+        # Snapshot role assignment while holding the lock
+        players_snapshot = list(game.players)
+
+    channel = bot.get_channel(game.channel_id)
+    if not channel:
+        return
+
+    # Count teams
+    good_count = sum(1 for p in players_snapshot if p.team == "good")
+    evil_count = sum(1 for p in players_snapshot if p.team == "evil")
+
+    # Build role list
+    role_names = []
+    for p in players_snapshot:
+        if p.role:
+            role_names.append(ROLES[p.role]["name"])
+    role_names.sort()
+
+    embed = discord.Embed(
+        title="Game Setup",
+        description=f"Good: {good_count} • Evil: {evil_count}",
+        color=discord.Color.purple()
+    )
+    if role_names:
+        embed.add_field(name="Roles in Play", value=", ".join(role_names), inline=False)
+
     await channel.send(embed=embed)
