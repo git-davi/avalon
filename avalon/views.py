@@ -405,7 +405,7 @@ async def send_role_dms(game: AvalonGame, bot):
             failed_mentions = [f"<@{p.user_id}>" for p in dm_failures]
             await channel.send(
                 f"⚠️ Could not send role information via DM to: {', '.join(failed_mentions)}\n"
-                f"Use the `/role` command here to view your role privately, or enable DMs from server members and try again."
+                f"Please enable DMs from server members to receive your role."
             )
 
 

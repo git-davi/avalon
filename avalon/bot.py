@@ -207,32 +207,18 @@ async def assassinate(interaction: discord.Interaction, target: discord.Member):
         
         # Send final game over message and clean up
         await send_game_over_message(game, bot)
-        if game.channel_id in active_games:
-            del active_games[game.channel_id]
-        if game.channel_id in active_ai_players:
-            del active_ai_players[game.channel_id]
+        cleanup_game(game)
     else:
         await interaction.followup.send("Invalid assassination attempt!", ephemeral=True)
 
 
-@bot.tree.command(name="role", description="Privately view your current role for this game")
-async def view_role(interaction: discord.Interaction):
-    """Send the user's role ephemerally as a fallback when DMs are disabled."""
-    await interaction.response.defer(ephemeral=True)
-
-    channel_id = interaction.channel_id
-    if channel_id not in active_games:
-        await interaction.followup.send("No active game in this channel.", ephemeral=True)
-        return
-
-    game = active_games[channel_id]
-    role_info = game.get_role_info_for_player(interaction.user.id)
-    if not role_info:
-        await interaction.followup.send("You are not in this game or roles have not been assigned yet.", ephemeral=True)
-        return
-
-    embed = create_role_embed(role_info)
-    await interaction.followup.send(embed=embed, ephemeral=True)
+def cleanup_game(game: AvalonGame):
+    """Clean up a game from the active lists."""
+    if game.channel_id in active_games:
+        del active_games[game.channel_id]
+    if game.channel_id in active_ai_players:
+        del active_ai_players[game.channel_id]
+    logger.info(f"Game in channel {game.channel_id} has ended and been cleaned up.")
 
 
 # Debug commands (only available in debug mode)
@@ -477,6 +463,7 @@ async def process_team_vote_results(game: AvalonGame):
             await channel.send(embed=create_game_embed(game), view=GameView(game))
         elif game.state == GameState.FINISHED:
             await send_game_over_message(game, bot)
+            cleanup_game(game)
     
     # Trigger AI for the next phase
     await run_ai_players(game)
@@ -528,6 +515,7 @@ async def process_mission_vote_results(game: AvalonGame):
             await channel.send(embed=create_game_embed(game), view=GameView(game))
         else:
             await send_game_over_message(game, bot)
+            cleanup_game(game)
     else:
         logger.error(f"Could not find channel {game.channel_id} for mission results")
             
@@ -608,10 +596,7 @@ async def run_ai_players(game: AvalonGame):
             if game.assassinate(assassin_id, target_id):
                 # Announce the game over
                 await send_game_over_message(game, bot)
-                if game.channel_id in active_games:
-                    del active_games[game.channel_id]
-                if game.channel_id in active_ai_players:
-                    del active_ai_players[game.channel_id]
+                cleanup_game(game)
 
 
 def run_bot():
