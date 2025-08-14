@@ -250,56 +250,84 @@ class MissionVoteView(discord.ui.View):
         from .bot import process_mission_vote_results
         
         try:
+            # Acknowledge immediately to avoid client "interaction failed" banners
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.defer()
+            except Exception:
+                pass
+
             async with self.game.lock:
                 success, should_process = self.game.vote_mission(self.user_id, True)
-                
+            
             if success:
-                if not interaction.response.is_done():
-                    await interaction.response.edit_message(content="You voted for the mission to **succeed**.", view=None)
-                
+                # Edit the original DM message to confirm and remove buttons
+                try:
+                    await interaction.message.edit(content="You voted for the mission to **succeed**.", view=None)
+                except Exception:
+                    pass
                 # Process results if this was the final vote
                 if should_process:
                     await process_mission_vote_results(self.game)
             else:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message("Could not record your vote.", ephemeral=True)
+                try:
+                    await interaction.followup.send("Could not record your vote.")
+                except Exception:
+                    pass
         except discord.errors.NotFound:
-            logger.warning(f"Interaction timed out for mission vote by user {interaction.user.display_name}")
+            logger.warning(f"Interaction NotFound for mission vote by user {interaction.user.display_name}")
+            try:
+                await interaction.followup.send("This mission vote is no longer active.")
+            except Exception:
+                pass
         except Exception as e:
             logger.error(f"Error in success_mission: {e}")
-            if not interaction.response.is_done():
-                try:
-                    await interaction.response.send_message("An error occurred while processing your vote.", ephemeral=True)
-                except:
-                    pass
+            try:
+                await interaction.followup.send("An error occurred while processing your vote.")
+            except Exception:
+                pass
             
     @discord.ui.button(label='Fail', style=discord.ButtonStyle.danger, emoji='❌')
     async def fail_mission(self, interaction: discord.Interaction, button: discord.ui.Button):
         from .bot import process_mission_vote_results
         
         try:
+            # Acknowledge immediately to avoid client "interaction failed" banners
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.defer()
+            except Exception:
+                pass
+
             async with self.game.lock:
                 success, should_process = self.game.vote_mission(self.user_id, False)
-                
+            
             if success:
-                if not interaction.response.is_done():
-                    await interaction.response.edit_message(content="You voted for the mission to **fail**.", view=None)
-                
+                # Edit the original DM message to confirm and remove buttons
+                try:
+                    await interaction.message.edit(content="You voted for the mission to **fail**.", view=None)
+                except Exception:
+                    pass
                 # Process results if this was the final vote
                 if should_process:
                     await process_mission_vote_results(self.game)
             else:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message("Could not record your vote.", ephemeral=True)
+                try:
+                    await interaction.followup.send("Could not record your vote.")
+                except Exception:
+                    pass
         except discord.errors.NotFound:
-            logger.warning(f"Interaction timed out for mission vote by user {interaction.user.display_name}")
+            logger.warning(f"Interaction NotFound for mission vote by user {interaction.user.display_name}")
+            try:
+                await interaction.followup.send("This mission vote is no longer active.")
+            except Exception:
+                pass
         except Exception as e:
             logger.error(f"Error in fail_mission: {e}")
-            if not interaction.response.is_done():
-                try:
-                    await interaction.response.send_message("An error occurred while processing your vote.", ephemeral=True)
-                except:
-                    pass
+            try:
+                await interaction.followup.send("An error occurred while processing your vote.")
+            except Exception:
+                pass
 
 
 class GameView(discord.ui.View):
