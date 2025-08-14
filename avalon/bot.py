@@ -550,30 +550,23 @@ async def process_team_vote_results(game: AvalonGame):
     approvals = sum(1 for vote in game.team_votes.values() if vote)
     rejections = len(game.team_votes) - approvals
     
-    # Create vote results embed (include mission team members)
+    # Create vote results embed using per-player icons in stable order
     vote_embed = discord.Embed(
         title="Team Vote Results",
-        description=f"**{approvals} Approve, {rejections} Reject**",
         color=discord.Color.green() if approvals > rejections else discord.Color.red()
     )
 
-    # Add detailed per-player votes in separate lists
+    # Ordered list of players with a white circle for approve and black circle for reject
     try:
-        approved_players = []
-        rejected_players = []
+        lines = []
         for player in game.players:
             vote_value = game.team_votes.get(player.user_id)
-            if vote_value is True:
-                approved_players.append(player.username)
-            elif vote_value is False:
-                rejected_players.append(player.username)
-        
-        if approved_players:
-            vote_embed.add_field(name="👍 Approved", value="\n".join(approved_players), inline=True)
-        if rejected_players:
-            vote_embed.add_field(name="👎 Rejected", value="\n".join(rejected_players), inline=True)
+            icon = "⚪" if vote_value is True else "⚫"
+            lines.append(f"{icon} {player.username}")
+        if lines:
+            vote_embed.add_field(name=f"Votes ({approvals} approve / {rejections} reject)", value="\n".join(lines), inline=False)
     except Exception as e:
-        logger.error(f"Error building vote breakdown: {e}")
+        logger.error(f"Error building vote list: {e}")
     
     # Include mission team members recap
     try:
@@ -651,9 +644,14 @@ async def process_mission_vote_results(game: AvalonGame):
     # Create mission results embed
     mission_embed = discord.Embed(
         title=f"Round {completed_round} - Mission Results",
-        description=f"**{fails} Fail{'s' if fails != 1 else ''}, {successes} Success{'es' if successes != 1 else ''}**",
         color=discord.Color.red() if mission_failed else discord.Color.green()
     )
+    # Add icon list: successes first (✅), then fails (❌)
+    try:
+        icons = ("✅" * successes) + ("❌" * fails)
+        mission_embed.add_field(name="Votes", value=icons if icons else "", inline=False)
+    except Exception:
+        pass
     
     # Add outcome/detail
     if game.state == GameState.FINISHED:
