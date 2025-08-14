@@ -89,18 +89,16 @@ class TeamVoteView(discord.ui.View):
     """View for voting on team proposals."""
     
     def __init__(self, game: AvalonGame, bot):
-        super().__init__(timeout=120)
+        # Do not auto-timeout; we'll delete this view/message when voting completes
+        super().__init__(timeout=None)
         self.game = game
         self.bot = bot
         # Snapshot the current team vote sequence to ignore stale messages
         self.sequence = game.team_vote_sequence
         # Local per-user selection state (user_id -> decision True/False)
         self.selected_decisions: Dict[int, bool] = {}
-
-        # Add a submit button (always enabled; selection tracked per user ephemerally)
-        self.submit_button = discord.ui.Button(label='Submit Vote', style=discord.ButtonStyle.primary, emoji='📨', disabled=False)
-        self.submit_button.callback = self.submit_vote
-        self.add_item(self.submit_button)
+        # Track per-user ephemeral selection message to delete if they change selection
+        self.selection_ephemeral_msgs: Dict[int, discord.Message] = {}
     
     @discord.ui.button(label='Approve', style=discord.ButtonStyle.success, emoji='👍')
     async def approve_team(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -117,8 +115,28 @@ class TeamVoteView(discord.ui.View):
                     return
                 # Save per-user selection
                 self.selected_decisions[interaction.user.id] = True
-            if not interaction.response.is_done():
-                await interaction.response.send_message("Selected: Approve. Press Submit to confirm.", ephemeral=True)
+            # Delete previous ephemeral selection view for this user, if any
+            try:
+                prev = self.selection_ephemeral_msgs.get(interaction.user.id)
+                if prev:
+                    await prev.delete()
+            except Exception:
+                pass
+            # Send an ephemeral Submit button for this user only
+            try:
+                view = TeamSubmitEphemeralView(self.game, self.sequence, True)
+                await interaction.response.send_message("Selected: Approve. Press Submit to confirm.", ephemeral=True, view=view)
+                try:
+                    msg = await interaction.original_response()
+                    self.selection_ephemeral_msgs[interaction.user.id] = msg
+                except Exception:
+                    pass
+            except discord.errors.InteractionResponded:
+                try:
+                    msg = await interaction.followup.send("Selected: Approve. Press Submit to confirm.", ephemeral=True, view=view)
+                    self.selection_ephemeral_msgs[interaction.user.id] = msg
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"Error in approve_team (select): {e}")
             if not interaction.response.is_done():
@@ -142,8 +160,28 @@ class TeamVoteView(discord.ui.View):
                     return
                 # Save per-user selection
                 self.selected_decisions[interaction.user.id] = False
-            if not interaction.response.is_done():
-                await interaction.response.send_message("Selected: Reject. Press Submit to confirm.", ephemeral=True)
+            # Delete previous ephemeral selection view for this user, if any
+            try:
+                prev = self.selection_ephemeral_msgs.get(interaction.user.id)
+                if prev:
+                    await prev.delete()
+            except Exception:
+                pass
+            # Send an ephemeral Submit button for this user only
+            try:
+                view = TeamSubmitEphemeralView(self.game, self.sequence, False)
+                await interaction.response.send_message("Selected: Reject. Press Submit to confirm.", ephemeral=True, view=view)
+                try:
+                    msg = await interaction.original_response()
+                    self.selection_ephemeral_msgs[interaction.user.id] = msg
+                except Exception:
+                    pass
+            except discord.errors.InteractionResponded:
+                try:
+                    msg = await interaction.followup.send("Selected: Reject. Press Submit to confirm.", ephemeral=True, view=view)
+                    self.selection_ephemeral_msgs[interaction.user.id] = msg
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"Error in reject_team (select): {e}")
             if not interaction.response.is_done():
@@ -152,7 +190,17 @@ class TeamVoteView(discord.ui.View):
                 except:
                     pass
 
-    async def submit_vote(self, interaction: discord.Interaction):
+class TeamSubmitEphemeralView(discord.ui.View):
+    """Ephemeral view shown to a single user to submit their selected vote."""
+    def __init__(self, game: AvalonGame, sequence: int, decision: bool):
+        # No timeout to avoid 'Interaction failed' for slow voters
+        super().__init__(timeout=None)
+        self.game = game
+        self.sequence = sequence
+        self.decision = decision
+
+    @discord.ui.button(label='Submit Vote', style=discord.ButtonStyle.primary, emoji='📨')
+    async def submit_vote(self, interaction: discord.Interaction, button: discord.ui.Button):
         from .bot import process_team_vote_results
         try:
             async with self.game.lock:
@@ -165,28 +213,18 @@ class TeamVoteView(discord.ui.View):
                     if not interaction.response.is_done():
                         await interaction.response.send_message("You have already submitted your vote.", ephemeral=True)
                     return
-                decision = self.selected_decisions.get(interaction.user.id)
-                if decision is None:
-                    if not interaction.response.is_done():
-                        await interaction.response.send_message("Please choose Approve or Reject first.", ephemeral=True)
-                    return
-                success, should_process = self.game.vote_team(interaction.user.id, decision)
+                success, should_process = self.game.vote_team(interaction.user.id, self.decision)
 
             if success:
-                # Lock in the vote; disable view for this user by removing buttons on the message
-                try:
-                    await interaction.response.send_message("Your vote has been submitted.", ephemeral=True)
-                except discord.errors.NotFound:
-                    pass
-                # Do not remove the main view for others; we keep it until all submit
-                # Process results if this was the final vote
+                if not interaction.response.is_done():
+                    await interaction.response.edit_message(content="Your vote has been submitted.", view=None)
                 if should_process:
                     await process_team_vote_results(self.game)
             else:
                 if not interaction.response.is_done():
-                    await interaction.response.send_message("Could not record your vote (maybe already submitted).", ephemeral=True)
+                    await interaction.response.send_message("Could not record your vote.", ephemeral=True)
         except Exception as e:
-            logger.error(f"Error in submit_vote: {e}")
+            logger.error(f"Error in ephemeral submit_vote: {e}")
             if not interaction.response.is_done():
                 try:
                     await interaction.response.send_message("An error occurred while submitting your vote.", ephemeral=True)
@@ -197,7 +235,8 @@ class MissionVoteView(discord.ui.View):
     """View for mission voting (sent via DM)."""
     
     def __init__(self, game: AvalonGame, user_id: int, bot):
-        super().__init__(timeout=120)
+        # No timeout for slow voters
+        super().__init__(timeout=None)
         self.game = game
         self.user_id = user_id
         self.bot = bot
@@ -354,7 +393,8 @@ class ProposeTeamView(discord.ui.View):
 class AssassinateView(discord.ui.View):
     """View for the Assassin to choose a target using interactive buttons."""
     def __init__(self, game: AvalonGame, bot):
-        super().__init__(timeout=180)
+        # No timeout for slow assassins
+        super().__init__(timeout=None)
         self.game = game
         self.bot = bot
         self.selected_target = None
