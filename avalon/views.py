@@ -94,11 +94,11 @@ class TeamVoteView(discord.ui.View):
         self.bot = bot
         # Snapshot the current team vote sequence to ignore stale messages
         self.sequence = game.team_vote_sequence
-        # Local selection state (None/True/False) before submission
-        self.selected_decision = None
+        # Local per-user selection state (user_id -> decision True/False)
+        self.selected_decisions: Dict[int, bool] = {}
 
-        # Add a submit button
-        self.submit_button = discord.ui.Button(label='Submit Vote', style=discord.ButtonStyle.primary, emoji='📨', disabled=True)
+        # Add a submit button (always enabled; selection tracked per user ephemerally)
+        self.submit_button = discord.ui.Button(label='Submit Vote', style=discord.ButtonStyle.primary, emoji='📨', disabled=False)
         self.submit_button.callback = self.submit_vote
         self.add_item(self.submit_button)
     
@@ -110,10 +110,15 @@ class TeamVoteView(discord.ui.View):
                     if not interaction.response.is_done():
                         await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
                     return
-                self.selected_decision = True
-            # Enable submit button after selection
-            self.submit_button.disabled = False
-            await interaction.response.edit_message(view=self)
+                # If already submitted, block reselection
+                if interaction.user.id in self.game.team_votes:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("You have already submitted your vote.", ephemeral=True)
+                    return
+                # Save per-user selection
+                self.selected_decisions[interaction.user.id] = True
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Selected: Approve. Press Submit to confirm.", ephemeral=True)
         except Exception as e:
             logger.error(f"Error in approve_team (select): {e}")
             if not interaction.response.is_done():
@@ -130,10 +135,15 @@ class TeamVoteView(discord.ui.View):
                     if not interaction.response.is_done():
                         await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
                     return
-                self.selected_decision = False
-            # Enable submit button after selection
-            self.submit_button.disabled = False
-            await interaction.response.edit_message(view=self)
+                # If already submitted, block reselection
+                if interaction.user.id in self.game.team_votes:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("You have already submitted your vote.", ephemeral=True)
+                    return
+                # Save per-user selection
+                self.selected_decisions[interaction.user.id] = False
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Selected: Reject. Press Submit to confirm.", ephemeral=True)
         except Exception as e:
             logger.error(f"Error in reject_team (select): {e}")
             if not interaction.response.is_done():
@@ -150,11 +160,17 @@ class TeamVoteView(discord.ui.View):
                     if not interaction.response.is_done():
                         await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
                     return
-                if self.selected_decision is None:
+                # Prevent double-submission
+                if interaction.user.id in self.game.team_votes:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("You have already submitted your vote.", ephemeral=True)
+                    return
+                decision = self.selected_decisions.get(interaction.user.id)
+                if decision is None:
                     if not interaction.response.is_done():
                         await interaction.response.send_message("Please choose Approve or Reject first.", ephemeral=True)
                     return
-                success, should_process = self.game.vote_team(interaction.user.id, self.selected_decision)
+                success, should_process = self.game.vote_team(interaction.user.id, decision)
 
             if success:
                 # Lock in the vote; disable view for this user by removing buttons on the message
