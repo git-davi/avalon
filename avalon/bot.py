@@ -376,7 +376,14 @@ if DEBUG_MODE:
             await interaction.followup.send("Team proposed successfully.")
 
             view = TeamVoteView(game, bot)
-            await interaction.followup.send(embed=embed, view=view)
+            msg = await interaction.followup.send(embed=embed, view=view)
+            try:
+                msg_id = getattr(msg, 'id', None)
+                if msg_id is not None:
+                    async with game.lock:
+                        game.active_team_vote_message_id = msg_id
+            except Exception:
+                pass
             
             await run_ai_players(game)
         else:
@@ -518,10 +525,32 @@ async def process_team_vote_results(game: AvalonGame):
             return
         game.team_results_processed_sequence = current_sequence
 
+    # Remove the active voting message to prevent further clicks or confusion
+    try:
+        channel = bot.get_channel(game.channel_id)
+        if channel and game.active_team_vote_message_id:
+            try:
+                message = await channel.fetch_message(game.active_team_vote_message_id)
+                try:
+                    await message.delete()
+                except Exception:
+                    # Fallback to disabling the view if delete is not permitted
+                    try:
+                        await message.edit(view=None)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        # Clear the tracked message id
+        async with game.lock:
+            game.active_team_vote_message_id = None
+    except Exception:
+        pass
+
     approvals = sum(1 for vote in game.team_votes.values() if vote)
     rejections = len(game.team_votes) - approvals
     
-    # Create vote results embed
+    # Create vote results embed (include mission team members)
     vote_embed = discord.Embed(
         title="Team Vote Results",
         description=f"**{approvals} Approve, {rejections} Reject**",
@@ -546,6 +575,14 @@ async def process_team_vote_results(game: AvalonGame):
     except Exception as e:
         logger.error(f"Error building vote breakdown: {e}")
     
+    # Include mission team members recap
+    try:
+        team_names = [next(p.username for p in game.players if p.user_id == uid) for uid in game.proposed_team]
+        if team_names:
+            vote_embed.add_field(name="Mission Team", value=", ".join(team_names), inline=False)
+    except Exception:
+        pass
+
     if game.state == GameState.MISSION:
         vote_embed.add_field(name="Result", value="Team Approved! Starting mission...", inline=False)
     elif game.state == GameState.TEAM_PROPOSAL:
@@ -567,7 +604,10 @@ async def process_team_vote_results(game: AvalonGame):
                 description=f"**Mission Team:** {', '.join(team_names)}\n\n⏳ Team members are voting on the mission outcome via DM...",
                 color=discord.Color.orange()
             )
-            await channel.send(embed=mission_banner)
+            msg = await channel.send(embed=mission_banner)
+            # Track mission in-progress banner to delete later
+            async with game.lock:
+                game.active_mission_banner_message_id = msg.id
             await send_mission_votes(game)
         elif game.state == GameState.TEAM_PROPOSAL:
             # Team rejected: show game summary
@@ -629,6 +669,21 @@ async def process_mission_vote_results(game: AvalonGame):
     channel = bot.get_channel(game.channel_id)
     if channel:
         logger.info(f"Sending mission results embed for round {completed_round}")
+        # Remove the mission in-progress banner if present
+        try:
+            if game.active_mission_banner_message_id:
+                try:
+                    banner_msg = await channel.fetch_message(game.active_mission_banner_message_id)
+                    await banner_msg.delete()
+                except Exception:
+                    try:
+                        await banner_msg.edit(view=None)
+                    except Exception:
+                        pass
+        finally:
+            async with game.lock:
+                game.active_mission_banner_message_id = None
+
         await channel.send(embed=mission_embed)
         
         # If moving to assassination, do NOT finish the game yet; prompt assassin via DM
@@ -699,7 +754,9 @@ async def run_ai_players(game: AvalonGame):
                     channel = bot.get_channel(game.channel_id)
                     if channel:
                         view = TeamVoteView(game, bot)
-                        await channel.send(embed=embed, view=view)
+                        msg = await channel.send(embed=embed, view=view)
+                        async with game.lock:
+                            game.active_team_vote_message_id = msg.id
                 # Continue to allow voting to proceed in the same orchestrator loop
                 continue
 

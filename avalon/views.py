@@ -92,62 +92,88 @@ class TeamVoteView(discord.ui.View):
         super().__init__(timeout=120)
         self.game = game
         self.bot = bot
+        # Snapshot the current team vote sequence to ignore stale messages
+        self.sequence = game.team_vote_sequence
+        # Local selection state (None/True/False) before submission
+        self.selected_decision = None
+
+        # Add a submit button
+        self.submit_button = discord.ui.Button(label='Submit Vote', style=discord.ButtonStyle.primary, emoji='📨', disabled=True)
+        self.submit_button.callback = self.submit_vote
+        self.add_item(self.submit_button)
     
     @discord.ui.button(label='Approve', style=discord.ButtonStyle.success, emoji='👍')
     async def approve_team(self, interaction: discord.Interaction, button: discord.ui.Button):
-        from .bot import process_team_vote_results
-        
         try:
             async with self.game.lock:
-                success, should_process = self.game.vote_team(interaction.user.id, True)
-                
-            if success:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message("You approved the team.", ephemeral=True)
-                
-                # Process results if this was the final vote
-                if should_process:
-                    await process_team_vote_results(self.game)
-            else:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message("Could not record your vote.", ephemeral=True)
-        except discord.errors.NotFound:
-            # Interaction has already timed out or been responded to, ignore
-            logger.warning(f"Interaction timed out for user {interaction.user.display_name}")
+                if self.sequence != self.game.team_vote_sequence or self.game.state != GameState.TEAM_VOTING:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
+                    return
+                self.selected_decision = True
+            # Enable submit button after selection
+            self.submit_button.disabled = False
+            await interaction.response.edit_message(view=self)
         except Exception as e:
-            logger.error(f"Error in approve_team: {e}")
+            logger.error(f"Error in approve_team (select): {e}")
             if not interaction.response.is_done():
                 try:
-                    await interaction.response.send_message("An error occurred while processing your vote.", ephemeral=True)
+                    await interaction.response.send_message("An error occurred.", ephemeral=True)
                 except:
                     pass
     
     @discord.ui.button(label='Reject', style=discord.ButtonStyle.danger, emoji='👎')
     async def reject_team(self, interaction: discord.Interaction, button: discord.ui.Button):
-        from .bot import process_team_vote_results
-        
         try:
             async with self.game.lock:
-                success, should_process = self.game.vote_team(interaction.user.id, False)
-                
+                if self.sequence != self.game.team_vote_sequence or self.game.state != GameState.TEAM_VOTING:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
+                    return
+                self.selected_decision = False
+            # Enable submit button after selection
+            self.submit_button.disabled = False
+            await interaction.response.edit_message(view=self)
+        except Exception as e:
+            logger.error(f"Error in reject_team (select): {e}")
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.send_message("An error occurred.", ephemeral=True)
+                except:
+                    pass
+
+    async def submit_vote(self, interaction: discord.Interaction):
+        from .bot import process_team_vote_results
+        try:
+            async with self.game.lock:
+                if self.sequence != self.game.team_vote_sequence or self.game.state != GameState.TEAM_VOTING:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
+                    return
+                if self.selected_decision is None:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("Please choose Approve or Reject first.", ephemeral=True)
+                    return
+                success, should_process = self.game.vote_team(interaction.user.id, self.selected_decision)
+
             if success:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message("You rejected the team.", ephemeral=True)
-                
+                # Lock in the vote; disable view for this user by removing buttons on the message
+                try:
+                    await interaction.response.send_message("Your vote has been submitted.", ephemeral=True)
+                except discord.errors.NotFound:
+                    pass
+                # Do not remove the main view for others; we keep it until all submit
                 # Process results if this was the final vote
                 if should_process:
                     await process_team_vote_results(self.game)
             else:
                 if not interaction.response.is_done():
-                    await interaction.response.send_message("Could not record your vote.", ephemeral=True)
-        except discord.errors.NotFound:
-            # Interaction has already timed out or been responded to, ignore
-            logger.warning(f"Interaction timed out for user {interaction.user.display_name}")
+                    await interaction.response.send_message("Could not record your vote (maybe already submitted).", ephemeral=True)
         except Exception as e:
-            logger.error(f"Error in reject_team: {e}")
+            logger.error(f"Error in submit_vote: {e}")
             if not interaction.response.is_done():
                 try:
-                    await interaction.response.send_message("An error occurred while processing your vote.", ephemeral=True)
+                    await interaction.response.send_message("An error occurred while submitting your vote.", ephemeral=True)
                 except:
                     pass
 
@@ -300,7 +326,10 @@ class ProposeTeamView(discord.ui.View):
                 color=discord.Color.gold()
             )
             view = TeamVoteView(self.game, self.bot)
-            await channel.send(embed=embed, view=view)
+            msg = await channel.send(embed=embed, view=view)
+            # Track the active vote message id so we can disable it when voting completes
+            async with self.game.lock:
+                self.game.active_team_vote_message_id = msg.id
             # Now trigger AI voting
             await run_ai_players(self.game)
         else:

@@ -83,6 +83,10 @@ class AvalonGame:
         self.proposed_team: List[int] = []  # Player user_ids
         self.team_votes: Dict[int, bool] = {}  # user_id -> approve/reject
         self.mission_votes: Dict[int, bool] = {}  # user_id -> success/fail
+        # Track the active team vote message in the channel to disable it when voting ends
+        self.active_team_vote_message_id: Optional[int] = None
+        # Track the mission in-progress banner message to delete when mission completes
+        self.active_mission_banner_message_id: Optional[int] = None
         
         # Role information
         self.roles_assigned: Dict[int, str] = {}  # user_id -> role
@@ -193,7 +197,10 @@ class AvalonGame:
         return True
     
     def vote_team(self, user_id: int, approve: bool) -> tuple[bool, bool]:
-        """Vote on the proposed team. Returns (success, should_process_results)."""
+        """Vote on the proposed team. Returns (success, should_process_results).
+
+        Once a player submits a vote, it cannot be changed during the same team vote.
+        """
         if self.state != GameState.TEAM_VOTING:
             return False, False
         if user_id not in [p.user_id for p in self.players]:
