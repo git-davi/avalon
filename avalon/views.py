@@ -108,6 +108,11 @@ class TeamVoteView(discord.ui.View):
                     if not interaction.response.is_done():
                         await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
                     return
+                # Must be a player in this game to interact
+                if interaction.user.id not in [p.user_id for p in self.game.players]:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("You are not part of this game.", ephemeral=True)
+                    return
                 # If already submitted, block reselection
                 if interaction.user.id in self.game.team_votes:
                     if not interaction.response.is_done():
@@ -152,6 +157,11 @@ class TeamVoteView(discord.ui.View):
                 if self.sequence != self.game.team_vote_sequence or self.game.state != GameState.TEAM_VOTING:
                     if not interaction.response.is_done():
                         await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
+                    return
+                # Must be a player in this game to interact
+                if interaction.user.id not in [p.user_id for p in self.game.players]:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("You are not part of this game.", ephemeral=True)
                     return
                 # If already submitted, block reselection
                 if interaction.user.id in self.game.team_votes:
@@ -207,6 +217,11 @@ class TeamSubmitEphemeralView(discord.ui.View):
                 if self.sequence != self.game.team_vote_sequence or self.game.state != GameState.TEAM_VOTING:
                     if not interaction.response.is_done():
                         await interaction.response.send_message("This team vote is no longer active.", ephemeral=True)
+                    return
+                # Must be a player in this game to submit
+                if interaction.user.id not in [p.user_id for p in self.game.players]:
+                    if not interaction.response.is_done():
+                        await interaction.response.send_message("You are not part of this game.", ephemeral=True)
                     return
                 # Prevent double-submission
                 if interaction.user.id in self.game.team_votes:
